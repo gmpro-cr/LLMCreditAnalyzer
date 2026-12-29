@@ -45,9 +45,8 @@ export function AppLayout({ children }: { children: React.ReactNode }) {
             })}
           </nav>
           <div className="ml-auto flex items-center gap-4">
-            <span className="chip hidden bg-white/[0.07] text-muted-foreground sm:inline-flex">
-              Demo workspace
-            </span>
+            {/* .chip sets display, which beats `hidden`: hide a wrapper instead. */}
+            <span className="hidden sm:block"><span className="chip bg-white/[0.07] text-muted-foreground">Demo workspace</span></span>
             <AccountMenu />
           </div>
         </div>

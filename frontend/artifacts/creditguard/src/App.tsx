@@ -50,10 +50,8 @@ function Router() {
   if (!isAuthenticated) {
     return (
       <Suspense fallback={null}>
-        <Switch>
-          <Route path="/" component={Landing} />
-          <Route><Redirect to="/" /></Route>
-        </Switch>
+        {/* Any address: the URL is kept, so signing in opens the page that was asked for. */}
+        <Landing />
       </Suspense>
     );
   }

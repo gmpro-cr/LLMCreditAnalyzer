@@ -16,11 +16,15 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cma as cma_mod
+import decision as decision_mod
+import grounding
 import organogram as og
 from cam_tables import COVENANTS, _inr, peer_table
-from credit_score import compute_scorecard, format_scorecard_md
+from credit_score import apply_caps, compute_scorecard, format_scorecard_md
 from ews_checklist import format_ews_checklist_md
 from finance_utils import EXISTING_DEBT_AMORT_YEARS, as_number
+from identity import source_entity
+from risk_flags import generate_risk_flags, trend_flags
 from validators import audit_facility_amounts, audit_memo_figures, strip_rupee_restatements
 
 logger = logging.getLogger(__name__)
@@ -71,7 +75,7 @@ CONFIDENCE = {
     "peer_comparison": ("medium", "Screener peer data (latest quarter)"),
     "due_diligence": ("low", "Public checks done; bureau/regulatory checks pending with RM"),
     "risk_summary": ("medium", "Synthesised; RM judgement required"),
-    "recommendation": ("low", "AI scaffold — recommendation must be authored by RM"),
+    "recommendation": ("low", "Stance derived from the figures; the RM and credit officer decide"),
     "ews_checklist": ("low", "Standard EWS parameters — monitor post-sanction"),
     "reference_check": ("low", "RM to complete"),
     "information_required": ("high", "Generated from data gaps"),
@@ -116,6 +120,8 @@ def to_crore_text(text: str) -> str:
         v = as_number(m.group(1))
         if v is None:
             return m.group(0)
+        if m.group(2).lower().startswith("lakh") and v < 100:
+            return m.group(0)  # a ₹3.75 lakh fine is not "₹0.04 Cr"
         cr = v / 10 if m.group(2).lower() in ("million", "mn") else v / 100
         return f"₹{fa(cr)} Cr"
     return _MILLION.sub(sub, text or "")
@@ -203,21 +209,51 @@ def rating_summary(ar: Dict[str, Any]) -> str:
     return "; ".join(parts)
 
 
+def rating_hint(ctx: Dict[str, Any]) -> str:
+    """'latest rating action listed: ICRA, 29 Jun' — Screener lists rating actions by
+    agency and date without the grade, so the RM knows a rationale exists to obtain."""
+    for line in (ctx["fin"].get("company_info") or {}).get("credit_ratings") or []:
+        m = re.search(r"Rating update \| (\d{1,2} [A-Z][a-z]{2}(?: \d{4})?) from ([A-Za-z]+)", str(line))
+        if m:
+            return f"latest rating action listed: {m.group(2).upper()}, {m.group(1)}"
+    return ""
+
+
+def entity_label(ent: Dict[str, Any]) -> str:
+    name = ent.get("listed_name") or "not recorded — re-fetch the financials to confirm"
+    tick = f" ({ent['ticker']})" if ent.get("ticker") else ""
+    note = {"mismatch": " — **NOT THE BORROWER**", "partial": " — name differs from the borrower; RM to confirm"}
+    return name + tick + note.get(ent.get("status"), "")
+
+
 def snapshot_table(ctx: Dict[str, Any]) -> str:
     cm, fac = ctx["cma"], ctx["cma"]["facility"]
     a = (cm.get("actuals") or [{}])[-1]
-    ext = rating_summary(ctx["ar"]) or RM
+    ext = rating_summary(ctx["ar"]) or (f"{RM} — {rating_hint(ctx)}" if rating_hint(ctx) else RM)
+    ent = ctx["entity"]
+    if cm.get("fi"):
+        q = cm.get("fi_quality") or {}
+        figures = [[f"Income ({_fy(a.get('year'))}, {cm['basis'].lower()}) / PAT", f"₹{fa(a.get('sales'))} Cr / ₹{fa(a.get('pat'))} Cr"],
+                   ["Net worth / Borrowings", f"₹{fa(a.get('net_worth'))} Cr / " + (f"₹{fa(a['total_debt'])} Cr" if a.get("total_debt") is not None else "not available")],
+                   ["ROA · ROE", f"{fp(a.get('roa'))} · {fp(a.get('roe'))}"]]
+        if cm["fi"] != "insurer":
+            figures += [["(Borrowings + deposits) / net worth", fx(a.get("gearing"))],
+                        ["Gross / Net NPA", f"{fp(q.get('gnpa'), 2)} / {fp(q.get('nnpa'), 2)} ({q['as_of']})" if q else RM]]
+    else:
+        figures = None
     rows = [
         ["Borrower", ctx["company"]],
+        ["Financial statements of", entity_label(ent)],
         ["Sector", ctx.get("sector") or "—"],
         ["Proposed facility", f"{fac['type'].replace('_', ' ').title()} — ₹{fac['amount_cr']:,.2f} Cr"],
         ["External rating", ext],
         ["Internal rating (model)", ctx.get("grade") or "—"],
+        *(figures if figures is not None else [
         [f"Revenue ({_fy(a.get('year'))}, {cm['basis'].lower()})", f"₹{fa(a.get('sales'))} Cr"],
         ["EBITDA margin / PAT", f"{fp(a.get('ebitda_margin'))} / ₹{fa(a.get('pat'))} Cr"],
         ["Net worth / Total debt", f"₹{fa(a.get('net_worth'))} Cr / ₹{fa(a.get('total_debt'))} Cr"],
         ["Debt/EBITDA · TOL/TNW", f"{fx(a.get('debt_ebitda'))} · {fx(a.get('tol_tnw'))}"],
-        ["Pro forma DSCR · ICR", f"{fx(a.get('dscr'))} · {fx(a.get('icr'))}"],
+        ["Pro forma DSCR · ICR", f"{fx(a.get('dscr'))} · {fx(a.get('icr'))}"]]),
     ]
     return table(["Parameter", "Value"], rows, align_right_from=99)
 
@@ -226,8 +262,10 @@ def facility_table(ctx: Dict[str, Any]) -> str:
     fac, rm = ctx["cma"]["facility"], ctx["rm"]
     p = _rm(rm, "proposal") or {}
     tenor = (f"{p.get('tenor_months')} months" if p.get("tenor_months")
+             else f"12 months, renewable (indicative — {RM})" if fac["is_wc"]
              else f"{fac['tenor_years']} years (indicative — {RM})")
     repay = p.get("repayment") or (
+        "Non-fund based: funded only on devolvement or invocation" if fac["is_nfb"] else
         "Annual review (revolving)" if fac["is_wc"] else
         f"₹{fac['annual_principal']:,.2f} Cr p.a. over {fac['tenor_years'] - fac['moratorium_years']} years "
         f"(indicative — {RM})")
@@ -274,8 +312,110 @@ def spread_table(ctx: Dict[str, Any]) -> str:
     return table(head, rows)
 
 
+def period_note(ctx: Dict[str, Any]) -> str:
+    return "; ".join(f"{_fy(y)} accounts cover {m} months (year-end changed): income and cash-flow figures are annualised (× 12/{m}), "
+                     "balance-sheet figures are as reported" for y, m in ((ctx["deep"] or {}).get("period_months") or {}).items())
+
+
+# ── lenders and insurers ─────────────────────────────────────────────────────
+
+FI_RATIOS = [("Return on average assets", "roa", fp), ("Return on average equity", "roe", fp)]
+
+
+def fi_label(ctx: Dict[str, Any]) -> str:
+    return cma_mod.FI_LABEL[ctx["cma"]["fi"]]
+
+
+def _a(label: str) -> str:
+    return ("an " if label[0] in "aeiou" else "a ") + label
+
+
+def change_lines(ctx: Dict[str, Any]) -> str:
+    """Growth rates the model otherwise works out itself, sometimes wrongly ("sales expanded by
+    23.3% to 84,962 from 80,803")."""
+    def pc(now, was):
+        return None if now is None or not was or was < 0 else fp((now - was) / was * 100)
+    out = []
+    act = ctx["cma"].get("actuals") or []
+    names = [("sales", "sales"), ("ebitda", "EBITDA"), ("pat", "PAT"), ("net_worth", "net worth"), ("total_debt", "total debt"),
+             ("deposits", "deposits"), ("assets", "total assets")]
+    if len(act) > 1:
+        got = [f"{n} {c}" for k, n in names if (c := pc(act[-1].get(k), act[-2].get(k)))]
+        if got:
+            out.append(f"{_fy(act[-1]['year'])} over {_fy(act[-2]['year'])}: " + ", ".join(got))
+    q = (ctx["deep"] or {}).get("quarters") or {}
+    per, r = q.get("periods") or [], q.get("rows") or {}
+    if len(per) > 1:
+        cells = [(n, (r.get(k) or [])[-2:]) for k, n in names[:3]]
+        got = [f"{n} {c}" for n, v in cells if len(v) == 2 and (c := pc(v[1], v[0]))]
+        if got:
+            out.append(f"{per[-1]} over {per[-2]} (sequential): " + ", ".join(got))
+    return bullets(out)
+
+
+def fi_table(ctx: Dict[str, Any]) -> str:
+    act, ins = ctx["cma"].get("actuals") or [], ctx["cma"]["fi"] == "insurer"
+    spec = [("Total income" if ins else "Revenue (interest and other operating income)", "sales", fa), ("Growth", "sales_growth", fp),
+            ("Interest expense", "interest", fa), ("Interest expense / revenue", "interest_share", fp), ("Income net of interest", "nii", fa), ("PBT", "pbt", fa), ("PAT", "pat", fa),
+            ("Net worth", "net_worth", fa), ("Deposits", "deposits", fa), ("Borrowings", "total_debt", fa),
+            *([("Borrowings + deposits", "funds", fa)] if any(a.get("deposits") for a in act) else []),
+            ("Total assets", "assets", fa), ("(Borrowings + deposits) / net worth", "gearing", fx),
+            ("Interest expense / average borrowings + deposits", "cost_of_funds", fp), *FI_RATIOS]
+    rows = [[l] + [f(a.get(k)) for a in act] for l, k, f in spec if any(a.get(k) is not None for a in act)]
+    return table(["₹ Cr"] + [_fy(a["year"]) for a in act], rows)
+
+
+def fi_quality(deep: Dict[str, Any]) -> Dict[str, Any]:
+    """Latest reported gross and net NPA."""
+    q = (deep or {}).get("quarters") or {}
+    out: Dict[str, Any] = {}
+    for k in ("gnpa", "nnpa"):
+        hits = [(p, v) for p, v in zip(q.get("periods") or [], (q.get("rows") or {}).get(k) or []) if v is not None]
+        if hits:
+            out["as_of"], out[k] = hits[-1]
+    return out
+
+
+def fi_tests(ctx: Dict[str, Any]) -> List[List[str]]:
+    """[test, reference, latest] — regulatory minima; anything we do not hold is for the RM."""
+    q = ctx["cma"].get("fi_quality") or {}
+    a = (ctx["cma"].get("actuals") or [{}])[-1]
+    if ctx["cma"]["fi"] == "insurer":
+        return [["Solvency ratio", ">= 1.50x (IRDAI minimum)", RM], ["Combined ratio / persistency", "RM to set", RM]]
+    npa = lambda k: f"{q[k]:.2f}% ({q['as_of']})" if q.get(k) is not None else RM  # noqa: E731
+    return [["Capital adequacy (CRAR)", ">= 11.50% incl. capital conservation buffer (RBI)" if ctx["cma"]["fi"] == "bank"
+             else ">= 15.00% (RBI, for NBFCs subject to it)", RM],
+            ["Gross NPA", "RM to set", npa("gnpa")], ["Net NPA", "RM to set", npa("nnpa")],
+            ["(Borrowings + deposits) / net worth", "RM to set", fx(a.get("gearing"))],
+            ["Liquidity coverage ratio (LCR)", ">= 100% where applicable (RBI)", RM],
+            ["Asset-liability mismatch, up to 1 year", "No material negative gap", RM]]
+
+
+def fi_tests_table(ctx: Dict[str, Any]) -> str:
+    return table(["Test", "Reference", "Latest"], fi_tests(ctx), align_right_from=99)
+
+
+def fi_basis_md(ctx: Dict[str, Any]) -> str:
+    return bullets([f"Basis: **{ctx['cma']['basis']}** financial statements (Screener.in). Verify against audited accounts.",
+                    f"The borrower is {_a(fi_label(ctx))}. "
+                    + ("Premiums and claims drive its cash flow" if ctx["cma"]["fi"] == "insurer" else
+                       "Interest is its main operating cost and borrowings fund its assets") + ", so DSCR, "
+                    "debt service projections, stress cases and working-capital limits built for trading and manufacturing companies are not computed, "
+                    "and the internal grade model does not apply.", period_note(ctx)])
+
+
+def fi_rules(ctx: Dict[str, Any]) -> str:
+    return (f"\n- THE BORROWER IS A {fi_label(ctx).upper()}. Never use or estimate DSCR, EBITDA, interest coverage, current ratio, working-capital "
+            "days, MPBF, free cash flow or debt/EBITDA, even if the section instruction names them. Assess instead: capital adequacy, asset "
+            "quality, funding mix and cost, asset-liability maturity, liquidity, earnings (ROA, ROE) and growth. Use only figures in the context; "
+            "for the rest write \"[RM to provide: <what>]\". Never list capital adequacy, solvency or liquidity as a strength or call it "
+            "adequate unless its ratio is in the context.")
+
+
 def assumptions_md(ctx: Dict[str, Any]) -> str:
     cm = ctx["cma"]
+    if cm.get("fi"):
+        return fi_basis_md(ctx)
     a = (cm.get("projections") or {}).get("assumptions") or {}
     fac = cm["facility"]
     items = [
@@ -294,12 +434,19 @@ def assumptions_md(ctx: Dict[str, Any]) -> str:
          f"projected year and repaid ₹{fac['annual_principal']:,.2f} Cr p.a."
          + ("" if fac["tenor_from_rm"] else f" (indicative {fac['tenor_years']}-year tenor — {RM} actual tenor)"))
         if not fac["is_wc"] else
+        f"Proposed {fac['type'].replace('_', ' ')} limit of ₹{fac['amount_cr']:,.2f} Cr is non-fund based: no drawdown, "
+        f"interest or principal is projected. Devolvement would add up to that amount to funded debt."
+        if fac["is_nfb"] else
         f"Proposed WC facility of ₹{fac['amount_cr']:,.2f} Cr assumed fully utilised.",
+        "" if fac["is_nfb"] else
+        f"The proposed facility is priced at {fp(a.get('facility_rate_pct'), 2)} "
+        + ("(RM input)." if _rm(ctx["rm"], "proposal", "rate_pct") else f"(indicative — {RM} actual rate)."),
         "Net fixed assets held flat in projections (maintenance capex assumed equal to depreciation); "
         "no growth capex is modelled unless the RM provides a capex plan.",
         "DSCR = (PAT + Depreciation + Interest) / (Interest + scheduled principal of term debt + proposed TL). "
         "Current maturities of long-term debt may be classified within short-term borrowings — obtain the "
         "repayment schedule to firm up DSCR.",
+        period_note(ctx),
     ]
     return bullets(items)
 
@@ -362,6 +509,8 @@ def standalone_table(ctx: Dict[str, Any]) -> str:
         return ""
     spec = [("Net sales", "sales"), ("EBITDA", "ebitda"), ("Interest", "interest"), ("PAT", "pat"),
             ("Net worth", "net_worth"), ("Borrowings", "borrowings"), ("Investments", "investments")]
+    if ctx["cma"].get("fi"):
+        spec = [x for x in spec if x[1] != "ebitda"]
     rows = [[lab] + [fa(v) for v in r.get(k) or []] for lab, k in spec]
     return table(["Borrower entity — standalone (₹ Cr)"] + [_fy(y) for y in yrs], rows)
 
@@ -414,6 +563,9 @@ def quarter_table(ctx: Dict[str, Any]) -> str:
     spec = [("Sales", "sales", fa), ("EBITDA", "ebitda", fa), ("EBITDA margin", "opm_pct", fp),
             ("Other income", "other_income", fa), ("Interest", "interest", fa), ("Depreciation", "depreciation", fa),
             ("PBT", "pbt", fa), ("PAT", "pat", fa)]
+    if ctx["cma"].get("fi"):
+        spec = [("Revenue", "sales", fa), *spec[4:5], *spec[6:], ("Gross NPA", "gnpa", lambda v: fp(v, 2)), ("Net NPA", "nnpa", lambda v: fp(v, 2))]
+        spec = [x for x in spec if any(v is not None for v in r.get(x[1]) or [])]
     rows = [[lab] + [fn((r.get(k) or [None] * len(per))[off + i]) for i in range(len(keep))] for lab, k, fn in spec]
     rows.append(["Sales growth YoY"] + [yoy("sales", i) for i in range(len(keep))])
     rows.append(["PAT growth YoY"] + [yoy("pat", i) for i in range(len(keep))])
@@ -446,9 +598,15 @@ def instruments_table(ctx: Dict[str, Any]) -> str:
 
 def covenant_test_table(ctx: Dict[str, Any]) -> str:
     rv = ctx["ratios"]
+    last = (ctx["cma"].get("actuals") or [{}])[-1]
     rows = []
     for key, label, op, thr, unit in COVENANTS + [("debt_ebitda", "Total Debt / EBITDA", "<=", 3.50, "x")]:
         v = as_number(rv.get(key))
+        base = {"tol_tnw": ("net_worth", "Negative net worth"), "debt_equity": ("net_worth", "Negative net worth"),
+                "debt_ebitda": ("ebitda", "Negative EBITDA")}.get(key)
+        if v is None and base and (last.get(base[0]) or 0) < 0:
+            rows.append([f"{label} {op} {thr:.2f}{unit}", base[1], "Not complied"])
+            continue
         if v is None:
             rows.append([f"{label} {op} {thr:.2f}{unit}", "Not computable", "To be tested on audited CMA"])
             continue
@@ -498,7 +656,7 @@ def mpbf_table(ctx: Dict[str, Any]) -> str:
             ["Working capital gap (WCG)", fa(m["wcg"])], ["Less: 25% of current assets (margin)", fa(m["margin_25pct_ca"])],
             ["Maximum permissible bank finance (MPBF)", fa(m["mpbf"])],
             ["Existing short-term / WC borrowings", fa(m["existing_wc_borrowings"])],
-            ["Proposed WC facility", fa(m["proposed"])], ["Headroom / (excess)", fa(m["headroom"])]]
+            ["Proposed WC facility" if not ctx["cma"]["facility"]["is_nfb"] else "Proposed facility (non-fund based)", fa(m["proposed"])], ["Headroom / (excess)", fa(m["headroom"])]]
     return table([f"Tandon Method II — {_fy(m.get('year'))} (₹ Cr)", "Amount"], rows)
 
 
@@ -507,6 +665,14 @@ def sensitivity_table(ctx: Dict[str, Any]) -> str:
     rows = [[r["scenario"], fa(r["sales"]), fa(r["ebitda"]), fa(r["pat"]), fx(r["icr"]), fx(r["dscr"])] for r in s]
     yr = _fy((((ctx["cma"].get("projections") or {}).get("rows") or [{}])[0]).get("year", ""))
     return table([f"Scenario ({yr})", "Sales", "EBITDA", "PAT", "ICR", "DSCR"], rows)
+
+
+def stress_split(ctx: Dict[str, Any]) -> str:
+    """Which stress cases breach the DSCR benchmark, so the model need not compare numbers."""
+    s = [r for r in (ctx["cma"].get("sensitivity") or [])[1:] if r.get("dscr") is not None]
+    names = lambda rows: "; ".join(f"{r['scenario']} ({fx(r['dscr'])})" for r in rows) or "none"  # noqa: E731
+    return (f"Below 1.25x: {names([r for r in s if r['dscr'] < 1.25])}. "
+            f"At or above 1.25x: {names([r for r in s if r['dscr'] >= 1.25])}.")
 
 
 def ratings_table(ctx: Dict[str, Any]) -> str:
@@ -523,6 +689,10 @@ def lenders_table(ctx: Dict[str, Any]) -> str:
                  b.get("security") or "—", b.get("remarks") or "—"] for b in rows_in if b.get("bank")]
         return table(["Lender", "Facility", "Sanctioned (₹ Cr)", "Outstanding (₹ Cr)", "Security", "Remarks"], rows, align_right_from=2)
     a = (ctx["cma"].get("actuals") or [{}])[-1]
+    if ctx["cma"].get("fi"):
+        return table(["Lender", "Facility", "Sanctioned (₹ Cr)", "Outstanding (₹ Cr)", "Security", "Remarks"],
+                     [[RM + " — lender-wise break-up", "All borrowings", "—", fa(a.get("total_debt")), "—",
+                       f"Per balance sheet {_fy(a.get('year'))}"]], align_right_from=2)
     rows = [[RM + " — lender-wise break-up", "Term loans / NCDs / ECB", "—", fa(a.get("term_debt")), "—",
              f"Per balance sheet {_fy(a.get('year'))}"],
             [RM + " — consortium / multiple banking", "Working capital (FB + NFB)", "—", fa(a.get("st_debt")), "—",
@@ -630,15 +800,21 @@ def info_requests(ctx: Dict[str, Any]) -> List[Tuple[str, str, str]]:
             out.append((pri, item, why))
     need(not p.get("purpose"), "Before sanction", "Purpose / end-use of the facility", "Proposal; end-use covenant")
     need(not p.get("tenor_months") and not fac["is_wc"], "Before sanction", "Tenor, moratorium and repayment schedule",
-         "Projections and DSCR use an indicative 5-year tenor")
+         "Projections and DSCR use an indicative 5-year tenor" if not ctx["cma"].get("fi") else "Repayment terms")
     need(not p.get("pricing"), "Before sanction", "Pricing (benchmark + spread) and fees", "Proposal")
     need(not sec.get("primary"), "Before sanction", "Primary security and charge type (exclusive / pari passu)", "Security snapshot")
     need(not sec.get("collateral"), "Before sanction", "Collateral details with valuation and date", "Security cover")
     need(not sec.get("guarantees"), "Before sanction", "Personal / corporate guarantees with guarantor net worth", "Security")
     need(not _rm(rm, "banking"), "Before sanction", "Lender-wise banking arrangement (FB/NFB/TL: sanctioned, outstanding, security)",
          "Banking arrangement; system exposure")
-    need(True, "Before sanction", "Repayment schedule of existing term debt (incl. current maturities)",
+    fi = ctx["cma"].get("fi")
+    need(not fi, "Before sanction", "Repayment schedule of existing term debt (incl. current maturities)",
          "Firms up DSCR (currently estimated at term debt / 5)")
+    need(fi in ("bank", "nbfc"), "Before sanction", "CRAR (Tier I and II), gross / net NPA, provision cover and stage-wise loans",
+         "Capital and asset-quality tests")
+    need(fi in ("bank", "nbfc"), "Before sanction", "Asset-liability maturity statement, LCR and undrawn bank lines", "Funding and liquidity")
+    need(fi in ("bank", "nbfc"), "Before sanction", "Loan book by product, geography and ticket size, with the 10 largest exposures", "Concentration risk")
+    need(fi == "insurer", "Before sanction", "Solvency ratio, combined ratio / persistency, claims and investment-portfolio quality", "Solvency assessment")
     need(not conduct.get("cibil_cmr"), "Before sanction", "CIBIL / CMR report of the borrower", "Due diligence")
     need(not conduct.get("crilc"), "Before sanction", "CRILC SMA status and exposure report", "Due diligence")
     need(not conduct.get("defaulter_checks"), "Before sanction", "RBI / CIBIL defaulter and wilful-defaulter checks on company and directors",
@@ -692,23 +868,37 @@ def _spread_text(ctx: Dict[str, Any]) -> str:
 def build_context(ctx: Dict[str, Any]) -> str:
     cm, ar, rm = ctx["cma"], ctx["ar"], ctx["rm"]
     fac = cm["facility"]
+    fi, last = cm.get("fi"), (cm.get("actuals") or [{}])[-1]
+    owed = as_number(last.get("total_debt"))
     parts = [
         f"BORROWER: {ctx['company']} | SECTOR: {ctx.get('sector') or '—'} | FINANCIAL BASIS: {cm['basis']}",
         f"PROPOSED FACILITY (use exactly): {fac['type'].replace('_', ' ').title()} of ₹{fac['amount_cr']:,.2f} Cr",
         "FACILITY TERMS:\n" + facility_table(ctx),
         "ABOUT (Screener): " + ((ctx.get("about") or "")[:600] or "—"),
         "SCREENER KEY POINTS (borrower STANDALONE page — do not mix with consolidated figures): "
-        + " | ".join(ctx.get("key_points") or []),
-        "SUMMARY SPREAD (₹ Cr; E = projected):\n" + _spread_text(ctx),
-        "PROJECTION & DSCR ASSUMPTIONS:\n" + assumptions_md(ctx),
-        "PARAMETER ASSESSMENT (deterministic — use these ratings verbatim):\n" + assessment_table(ctx),
-        "COST STRUCTURE:\n" + cost_table(ctx),
+        # Screener's stock-tip lines ("expected to give good quarter") are not credit evidence.
+        + " | ".join(k for k in ctx.get("key_points") or [] if not re.search(r"expected to|stock is|book value", k, re.I)),
+        *(["LENDER / INSURER FINANCIALS:\n" + fi_table(ctx), "PRUDENTIAL TESTS:\n" + fi_tests_table(ctx)] if fi else [
+          "SUMMARY SPREAD (₹ Cr; E = projected):\n" + _spread_text(ctx)]),
+        (f"TOTAL DEBT INCLUDING THE PROPOSAL IF FULLY DRAWN: ₹{fa(owed + fac['amount_cr'])} Cr" if owed is not None else ""),
+        "BASIS AND ASSUMPTIONS:\n" + assumptions_md(ctx),
+        *([] if fi else ["PARAMETER ASSESSMENT (deterministic — use these ratings verbatim):\n" + assessment_table(ctx),
+                         "COST STRUCTURE:\n" + cost_table(ctx)]),
         "QUARTERLY RESULTS:\n" + quarter_table(ctx),
+        "CHANGES (use these; do not work out growth rates yourself):\n" + change_lines(ctx),
         "SHAREHOLDING:\n" + shareholding_table(ctx),
-        "SENSITIVITY (first projected year):\n" + sensitivity_table(ctx),
-        "COVENANT TESTING:\n" + covenant_test_table(ctx),
+        *([] if fi else ["SENSITIVITY (first projected year):\n" + sensitivity_table(ctx) + "\n" + stress_split(ctx),
+                         "COVENANT TESTING:\n" + covenant_test_table(ctx)]),
     ]
-    if fac["is_wc"]:
+    if ctx["flags"]:
+        parts.append("RISK FLAGS (computed; every High flag must be addressed in Key Risks and Recommendation):\n"
+                     + bullets([f"{f['severity'].upper()} — {f['title']}: {f['description']}" for f in ctx["flags"]]))
+    d = ctx["decision"]
+    parts.append(f"CREDIT STANCE (computed from the figures; explain it, never restate it as approve or decline): {d['headline']}\n"
+                 + bullets(d["reasons"] + d["watch"]))
+    if fi:
+        pass
+    elif fac["is_wc"]:
         parts.append("MPBF:\n" + mpbf_table(ctx))
     else:
         parts.append("PROPOSED TL REPAYMENT & DSCR BY YEAR:\n" + repayment_table(ctx))
@@ -758,16 +948,21 @@ def build_context(ctx: Dict[str, Any]) -> str:
     peers = peer_table(ctx["fin"]) if ctx["fin"].get("peers") else ""
     parts.append("PEERS (Screener, latest quarter):\n" + (peers or "not available"))
     if ctx.get("research"):
-        parts.append("WEB RESEARCH BRIEF (claims tagged 'from LLM knowledge — verify' are unverified):\n" + ctx["research"][:4500])
+        parts.append("WEB RESEARCH BRIEF (claims tagged 'from LLM knowledge — verify' are unverified):\n" + ctx["research"][:10000])
     cov = "; ".join(f"{label} {op} {thr:.2f}{unit}" for _k, label, op, thr, unit in COVENANTS) + "; Total Debt/EBITDA <= 3.50x"
-    parts.append("STANDARD FINANCIAL COVENANTS: " + cov)
+    if not fi:
+        parts.append("STANDARD FINANCIAL COVENANTS: " + cov)
     return "\n\n".join(p for p in parts if p)
 
 
 RULES = """WRITING RULES (a bank credit committee reads this):
 - Analyse, do not describe. For every trend give the figure, the change, the driver and what it means for repayment.
 - Cite figures exactly as they appear in the context tables (₹ Cr, Indian grouping, whole crore from ₹100 Cr).
-- Use short paragraphs and bullet points; bold the conclusion of each paragraph.
+- Use short paragraphs and bullet points. Bold at most one short phrase per paragraph, never a whole sentence.
+- State the weakness before the comfort. If a stress case breaches a benchmark, say so in the same sentence as the base case.
+- Never write "approve", "decline" or "recommend sanction": the recommendation line is computed and inserted for you.
+- When you quote a growth rate, name its period exactly as the context does (a 3-yr CAGR is not a 5-yr CAGR). When you
+  quote a stress result, name the scenario it belongs to.
 - Never restate a table that is already shown — interpret it.
 - Use the deterministic Assessment ratings verbatim; never invent another rating.
 - Where information is not in the context, write "[RM to provide: <what>]" — never guess names, amounts, ratings,
@@ -783,7 +978,7 @@ RULES = """WRITING RULES (a bank credit committee reads this):
   approximate classification, to be verified from the audited balance sheet" — never as a covenant breach.
 - Annual-report notes are often in ₹ million: convert to ₹ crore (divide by 10) before quoting.
 - Growth figures: YoY compares with the immediately previous year in the spread; quote that year's figure.
-- Measured language: no absolutes such as "minimal risk", "fully supported", "seamless", "unassailable";
+- Measured language: no absolutes or praise such as "minimal risk", "fully supported", "robust", "exceptional", "seamless";
   state the cushion with numbers instead.
 - Never repeat these instructions or name context blocks (e.g. "SUMMARY SPREAD") in the text.
 - No headings unless the section instruction asks for them."""
@@ -827,8 +1022,9 @@ PROMPTS: Dict[str, str] = {
                            "supports the annual projections.",
     "facility_assessment": "Assessment of the facility (200-320 words): for a term loan — repayment capacity from the "
                            "year-wise DSCR table, cushion over 1.25x, the sensitivity results and the break-point risks; "
-                           "for working capital — MPBF / drawing-power logic and headroom. State clearly whether the "
-                           "proposed amount and structure are supported.",
+                           "for working capital — MPBF / drawing-power logic and headroom; for a letter of credit or guarantee — "
+                           "the devolvement / invocation risk and the underlying trade cycle. State what the figures "
+                           "support and what would break them.",
     "banking_arrangement": "Banking arrangement commentary (150-250 words): external ratings and what they imply, the "
                            "borrowing mix (term vs working capital, secured vs unsecured, domestic vs foreign currency), "
                            "existing lenders (RM inputs only, else [RM to provide]), account conduct and CIBIL/CRILC status "
@@ -843,15 +1039,31 @@ PROMPTS: Dict[str, str] = {
     "risk_summary": "Key risks & mitigants. Output ONLY a markdown table with header | Key risk | Mitigant | and 6-8 rows. "
                     "Each risk: bold title + 1-2 sentences with figures. Each mitigant: specific, grounded in the data or "
                     "a covenant/condition — never generic.",
-    "recommendation": "Recommendation (250-380 words): the decision (approve / approve with conditions / decline) — "
-                      "while any pre-sanction information is still [RM to provide], the decision must read 'Approve, "
-                      "subject to the conditions below' — and the "
-                      "rationale in 4-6 bullets (strengths) and 3-4 bullets (concerns and how they are addressed); then "
+    "recommendation": "Rationale for the computed credit stance (250-380 words). Do not write the recommendation itself. "
+                      "Start with '**Concerns:**' in 3-5 bullets — every High risk flag, and any stress case that breaches a "
+                      "benchmark, each with the condition that would address it; then '**Strengths:**' in 3-5 bullets; then "
                       "'**Conditions precedent:**' as bullets and '**Pre-disbursement information pending:**' as bullets "
                       "drawn from the [RM to provide] items. Do not write the covenant tables (they are appended).",
     "executive_summary": "Executive summary (280-380 words): the proposal; the borrower and group in two sentences; the "
                          "financial profile with the key figures (sales, EBITDA margin, PAT, net worth, Debt/EBITDA, DSCR); "
-                         "external rating; top 3 strengths and top 3 risks as bullets; the recommendation in one bold line.",
+                         "external rating; top 3 risks and top 3 strengths as bullets. Do not write a recommendation line.",
+}
+
+# Section instructions that name corporate measures, rewritten for a lender or insurer.
+FI_PROMPTS: Dict[str, str] = {
+    "financial_analysis": "Overall financial commentary (200-300 words): growth, earnings, capital and funding over the years shown, and the "
+                          "key takeaway for this proposal. Do not repeat the table.",
+    "sales_profitability": "Income and earnings analysis (250-350 words): growth in revenue and in income net of interest, interest expense as a "
+                           "share of revenue, ROA and ROE trend, quarter trend, and what sustains earnings.",
+    "leverage_debt": "Capital, gearing and funding (250-350 words): borrowings (and deposits) against net worth and its trend, cost of funds, "
+                     "funding mix from the annual report data, what is known and not known about capital adequacy, and the effect of the proposal.",
+    "working_capital_analysis": "Asset quality and liquidity (200-300 words): reported gross and net NPA if given and their trend, loan growth against "
+                                "capital growth, and the maturity and liquidity data the RM must obtain.",
+    "facility_assessment": "Assessment of the facility (180-280 words): how a lender or insurer of this kind repays (collections, refinancing, capital), "
+                           "what the available figures support, the refinancing risk, and the tests that must be completed first.",
+    "executive_summary": "Executive summary (250-350 words): the proposal; the borrower and group in two sentences; the financial profile with the key "
+                         "figures (income, PAT, net worth, borrowings, gearing, ROA, ROE); external rating; top 3 risks and top 3 strengths as "
+                         "bullets. Do not write a recommendation line.",
 }
 
 _DELIM = "###SECTION:"
@@ -867,16 +1079,16 @@ def _parse(raw: str, keys: List[str]) -> Dict[str, str]:
     return out
 
 
-def _draft(llm, context: str, company: str, keys: List[str]) -> Dict[str, str]:
-    spec = "\n".join(f"{_DELIM}{k}###\n{PROMPTS[k]}" for k in keys)
+def _draft(llm, context: str, company: str, keys: List[str], prompts: Dict[str, str] = PROMPTS, rules: str = RULES) -> Dict[str, str]:
+    spec = "\n".join(f"{_DELIM}{k}###\n{prompts[k]}" for k in keys)
     prompt = (f"{context}\n\n---\nYou are a senior credit analyst at an Indian bank writing the Credit Appraisal "
               f"Memorandum for \"{company}\". Write each section below; start each with its delimiter exactly as shown.\n\n"
-              f"{spec}\n\n{RULES}")
+              f"{spec}\n\n{rules}")
     out = _parse(llm(prompt), keys)
     missing = [k for k in keys if k not in out]
     for k in missing:  # one retry per missing section, singly
         single = _parse(llm(f"{context}\n\n---\nWrite only this section for \"{company}\":\n{_DELIM}{k}###\n"
-                            f"{PROMPTS[k]}\n\n{RULES}"), [k])
+                            f"{prompts[k]}\n\n{rules}"), [k])
         out.update(single)
     return out
 
@@ -894,7 +1106,7 @@ def compose(ctx: Dict[str, Any], prose: Dict[str, str]) -> Dict[str, str]:
                 "_Auto-extracted from the annual report (Form AOC-1); **RM to verify** in the Data Room before sanction._")
     is_wc = cm["facility"]["is_wc"]
     s = {
-        "executive_summary": [snapshot_table(ctx), P("executive_summary")],
+        "executive_summary": [snapshot_table(ctx), decision_mod.decision_md(ctx["decision"], detail=False), P("executive_summary")],
         "proposed_structure": ["**Facility terms**", facility_table(ctx), "**Current proposal**", P("proposed_structure")],
         "business_profile": [P("business_profile"),
                              ("**Segment / business-wise performance (annual report)**\n\n" + segment_table(ctx)) if segment_table(ctx) else "",
@@ -903,7 +1115,7 @@ def compose(ctx: Dict[str, Any], prose: Dict[str, str]) -> Dict[str, str]:
                              ("**Top suppliers (RM)**\n\n" + counterparties_table(_rm(ctx["rm"], "suppliers"), "suppliers")) if _rm(ctx["rm"], "suppliers") else
                              "**Top suppliers:** [RM to provide: top 10 suppliers with share of purchases]", ar_src],
         "group_organogram": [og.md_block(g) if g.get("entities") else "_Group structure not available — upload an organogram or enter the structure in the Data Room._",
-                             org_note, P("group_organogram"),
+                             org_note if g.get("entities") else "", P("group_organogram"),
                              ("**Group entities**\n\n" + entity_table(ctx)) if g.get("entities") else "",
                              ("**Borrower entity — standalone headline financials**\n\n" + standalone_table(ctx)) if standalone_table(ctx) else "",
                              ar_src],
@@ -941,12 +1153,26 @@ def compose(ctx: Dict[str, Any], prose: Dict[str, str]) -> Dict[str, str]:
                                 "may differ from the consolidated spread used elsewhere)."), P("peer_comparison")],
         "due_diligence": [due_diligence_table(ctx), "**Adverse information**", P("due_diligence")],
         "risk_summary": [P("risk_summary")],
-        "recommendation": [P("recommendation"), "**Financial covenants**", financial_covenants_table(),
+        "recommendation": [decision_mod.decision_md(ctx["decision"]), P("recommendation"), "**Financial covenants**", financial_covenants_table(),
                            "**General covenants**", general_covenants_table(ctx)],
         "ews_checklist": [format_ews_checklist_md()],
         "reference_check": [reference_md(ctx)],
         "information_required": [info_required_md(ctx)],
     }
+    if cm.get("fi"):
+        table_md = fi_table(ctx)
+        s.update({
+            "financial_analysis": ["**Basis**", assumptions_md(ctx), f"**Summary financials — {cm['basis']}**", table_md,
+                                   format_scorecard_md(ctx["scorecard"]), "**Commentary**", P("financial_analysis"), basis_src],
+            "sales_profitability": ["**Income and earnings**", P("sales_profitability"), basis_src],
+            "leverage_debt": ["**Prudential tests**", fi_tests_table(ctx),
+                              ("**Borrowing instruments (annual report)**\n\n" + instruments_table(ctx)) if instruments_table(ctx) else "",
+                              P("leverage_debt"), basis_src],
+            "working_capital_analysis": ["**Asset quality and liquidity**", P("working_capital_analysis"), basis_src],
+            "facility_assessment": [f"_Debt-service projections and stress cases are not computed for {_a(fi_label(ctx))}._", P("facility_assessment")],
+        })
+        rec = s["recommendation"]
+        rec[rec.index(financial_covenants_table())] = fi_tests_table(ctx)
     return {k: to_crore_text("\n\n".join(x for x in parts if x and str(x).strip())) for k, parts in s.items()}
 
 
@@ -978,7 +1204,7 @@ def summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
                                           "debt_ebitda", "tol_tnw", "dscr", "icr", "current_ratio")},
         "ebitda_margin_avg3": round(sum(x["ebitda_margin"] for x in (cm.get("actuals") or [])[-3:] if x.get("ebitda_margin") is not None)
                                     / max(1, len([x for x in (cm.get("actuals") or [])[-3:] if x.get("ebitda_margin") is not None])), 1)
-                              if cm.get("actuals") else None,
+                              if cm.get("actuals") and not cm.get("fi") else None,
         "rating": rating_summary(ar) or None,
         "grade": sc.get("grade") if sc.get("rated") else None,
         "grade_score": sc.get("score") if sc.get("rated") else None,
@@ -987,6 +1213,11 @@ def summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "sources": sources,
         "group_entities": len((ctx.get("group") or {}).get("entities") or []),
         "group_verified": bool((ctx.get("group") or {}).get("verified")),
+        "fi": {"kind": cm["fi"], "label": fi_label(ctx), **{k: a.get(k) for k in ("roa", "roe", "gearing")},
+               "nnpa": (cm.get("fi_quality") or {}).get("nnpa")} if cm.get("fi") else None,
+        "entity": ctx["entity"],
+        "decision": ctx["decision"],
+        "grade_caps": sc.get("caps") or [],
     }
 
 
@@ -1000,14 +1231,41 @@ def build_ctx(financials: Dict[str, Any], company: str, research: str, rm: Dict[
         "company": company, "sector": sector or ci.get("industry"), "fin": financials, "deep": deep,
         "cma": cm, "ratios": ratios, "rm": rm or {}, "ar": ar or {}, "group": group or {},
         "research": research or "", "about": ci.get("about"), "key_points": ci.get("key_points") or [],
+        "entity": source_entity(company, financials),
     }
-    try:
-        sc = compute_scorecard(financials, ratios)
-        ctx["scorecard"] = sc
-        ctx["grade"] = f"{sc.get('grade')} ({sc.get('score')}/100)" if sc.get("rated") else "Unrated"
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[CAMv2] scorecard failed: {e}")
+    if cm.get("fi"):
+        cm["fi_quality"] = fi_quality(deep)
+    ctx["flags"] = case_flags(cm, ratios)
+    if ctx["entity"]["status"] == "mismatch":
+        sc = {"grade": "Unrated", "band": "Unrated", "score": None, "rated": False, "factors": [],
+              "note": f"Not rated: the financial statements belong to {ctx['entity']['listed_name']}, not {company}."}
+    elif cm.get("fi"):
+        sc = {"grade": "Unrated", "band": "Unrated", "score": None, "rated": False, "factors": [],
+              "note": f"Not rated: the grade model covers trading and manufacturing companies, not {_a(fi_label(ctx))}."}
+    else:
+        sc = apply_caps(compute_scorecard(financials, ratios), cm, ctx["flags"])
+    ctx["scorecard"] = sc
+    ctx["grade"] = (f"{sc['grade']} (score {sc['score']}/100"
+                    + (f"; limited from {sc['uncapped_grade']}" if sc.get("caps") else "") + ")") if sc.get("rated") else "Unrated"
+    open_items = sum(1 for pri, _i, _w in info_requests(ctx) if pri == "Before sanction")
+    ctx["decision"] = decision_mod.assess(cm, ctx["flags"], sc, ctx["entity"], open_items, company)
     return ctx
+
+
+def case_flags(cm: Dict[str, Any], ratios: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Latest-year ratio flags plus multi-year and projected ones, most severe first."""
+    a = cm.get("actuals") or []
+    legacy = {"profit_loss": {"revenue": [x["sales"] for x in a], "pat": [x["pat"] for x in a]}}
+    flags = generate_risk_flags(ratios, legacy)
+    liq = (cm.get("assessment") or {}).get("liquidity") or {}
+    if liq.get("structural"):
+        for f in flags:
+            if f["ratio_key"] == "current_ratio":  # agree with the liquidity rating shown beside it
+                f.update(severity="low", title="Structural Low Current Ratio",
+                         description=f"Current ratio of {f['value']:.2f}x is below 1.0x because suppliers fund working capital "
+                                     "(negative cash-conversion cycle); operating cash flow is positive in each of the last 3 years.")
+    flags += trend_flags(cm)
+    return sorted(flags, key=lambda f: {"high": 0, "medium": 1, "low": 2}.get(f["severity"], 3))
 
 
 def _alternates(cm: Dict[str, Any]) -> Dict[str, list]:
@@ -1026,7 +1284,6 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
              only: Optional[Union[str, List[str]]] = None) -> Dict[str, Any]:
     """All sections, or just `only` (one key or a list — used to redraft sections that
     failed). Returns {key: section dict}; a full run adds _risk_flags / _summary etc."""
-    from risk_flags import generate_risk_flags
     ctx = build_ctx(financials, company, research, rm or {}, ar or {}, group or {}, sector)
     context = build_context(ctx)
     llm_keys = [k for k, _t, uses in SECTIONS if uses and k != "executive_summary"]
@@ -1036,11 +1293,13 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
         return {}
     if only_keys:
         llm_keys = [k for k in llm_keys if k in only_keys]
+    fi = ctx["cma"].get("fi")
+    style = ({**PROMPTS, **FI_PROMPTS}, RULES + fi_rules(ctx)) if fi else (PROMPTS, RULES)
     groups = [llm_keys[i:i + 3] for i in range(0, len(llm_keys), 3)]
     prose: Dict[str, str] = {}
     if groups and llm:
         with ThreadPoolExecutor(max_workers=min(6, len(groups))) as pool:
-            futs = [pool.submit(_draft, llm, context, company, g) for g in groups]
+            futs = [pool.submit(_draft, llm, context, company, g, *style) for g in groups]
             for f in as_completed(futs):
                 try:
                     prose.update(f.result())
@@ -1049,15 +1308,22 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
     if llm and (not only_keys or "executive_summary" in only_keys):
         digest = "\n\n".join(f"[{k}]\n{prose.get(k, '')[:700]}" for k in ("financial_analysis", "leverage_debt",
                                                                           "facility_assessment", "risk_summary", "recommendation"))
-        prose.update(_draft(llm, context + "\n\n--- SECTION DRAFTS ---\n" + digest, company, ["executive_summary"]))
+        prose.update(_draft(llm, context + "\n\n--- SECTION DRAFTS ---\n" + digest, company, ["executive_summary"], *style))
 
+    prose = {k: decision_mod.strip_verdicts(v) for k, v in prose.items()}
     composed = compose(ctx, prose)
+    evidence = context + "\n" + "\n".join(compose(ctx, {}).values())  # everything shown or given, minus the prose
     fac_cr = ctx["cma"]["facility"]["amount_cr"]
+    last = (ctx["cma"].get("actuals") or [{}])[-1]
+    # Matched as specific amounts: tracing alone would pass a mis-scaled "₹100 Cr" on any "100" in the data.
+    known = [abs(v) for v in [*(ctx["cma"].get("mpbf") or {}).values(), *(last.get(k) for k in ("total_debt", "st_debt", "term_debt", "net_worth", "sales", "pat"))]
+             if isinstance(v, (int, float))]
     out: Dict[str, Any] = {}
     keys = [k for k, _t, _u in SECTIONS if not only_keys or k in only_keys]
     for k in keys:
         content = scrub_assurances(strip_rupee_restatements(composed.get(k, "")),
-                                   bool(_rm(ctx["rm"], "conduct", "account_conduct")))
+                                   bool(_rm(ctx["rm"], "conduct", "account_conduct"))).replace("₹-", "-₹").replace("₹Nil Cr", "Nil")
+        content = re.sub(r"`(\[RM to provide[^`\]]*\])`", r"\1", content)  # models quote it as code
         conf, reason = CONFIDENCE.get(k, ("medium", ""))
         uses_llm = next((u for kk, _t, u in SECTIONS if kk == k), False)
         if uses_llm and llm and not prose.get(k):
@@ -1069,25 +1335,30 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
                   and not re.search(r"existing|sanctioned|limit|total|system|aggregate|consolidated|"
                                     r"capex|capital expenditure|plant|manufactur|factory|capacity|acqui|invest",
                                     i.get("excerpt", ""), re.I)]
-        if issues:
-            content += ("\n\n**Automated check:** this section cites "
-                        + ", ".join(f"₹{i['stated_cr']:,.2f} Cr" for i in issues)
-                        + f" in connection with the facility, but the proposed facility is ₹{fac_cr:,.2f} Cr.")
-            conf = "low"
+        # Reported beside the memo, not inside it: the committee copy used to carry notes such as
+        # "cites ₹311 Cr in connection with the facility" about the MPBF headroom.
+        fc = grounding.check({k: prose.get(k, "")}, evidence) if uses_llm else {"checked": 0, "traced": 0, "untraced": []}
+        listed = {i["figure"] for i in fc["untraced"]}
+        for i in issues:
+            fig = f"₹{i['stated_cr']:,.2f} Cr"
+            if any(abs(i["stated_cr"] - v) <= max(0.5, 0.005 * v) for v in known) or fig in listed:
+                continue  # MPBF headroom, existing borrowings: real figures, not a mis-scaled facility
+            fc["untraced"].append({"section": k, "figure": fig, "excerpt": i["excerpt"][:220]})
         out[k] = {"content": content, "title": TITLES[k], "ai_generated": uses_llm, "confidence": conf,
-                  "confidence_reason": reason, "drafted": bool(prose.get(k)) or not uses_llm}
+                  "confidence_reason": reason, "drafted": bool(prose.get(k)) or not uses_llm, "figure_check": fc}
     if not only_keys:
         # Peer and industry text quote other companies' ratios (e.g. a peer's ROCE).
         combined = "\n".join(v for k, v in prose.items() if k not in ("peer_comparison", "industry_analysis"))
         mism = audit_memo_figures(combined, ctx["ratios"], _alternates(ctx["cma"]))
-        if mism and "risk_summary" in out:
-            out["risk_summary"]["content"] += "\n\n**Figure verification (automated):**\n\n" + bullets(
-                [f"{m['label'].upper()}: text states {m['stated']}, computed {m['computed']} — reconcile." for m in mism])
-        a = ctx["cma"]["actuals"]
-        legacy = {"profit_loss": {"revenue": [x["sales"] for x in a], "pat": [x["pat"] for x in a]}}
-        out["_risk_flags"] = generate_risk_flags(ctx["ratios"], legacy)
+        out["_risk_flags"] = ctx["flags"]
         out["_credit_rating"] = ctx.get("scorecard") or {}
         out["_info_requests"] = [{"priority": p, "item": i, "why": w} for p, i, w in info_requests(ctx)]
         out["_section_order"] = [{"key": k, "title": t} for k, t, _u in SECTIONS]
-        out["_summary"] = summary(ctx)
+        checks = [v["figure_check"] for k, v in out.items() if not k.startswith("_")]
+        out["_summary"] = {**summary(ctx), "figure_check": {
+            "checked": sum(c["checked"] for c in checks),
+            # Per section, so redrafting one section can update the total.
+            "checked_by": {k: v["figure_check"]["checked"] for k, v in out.items() if not k.startswith("_")},
+            "untraced": [i for c in checks for i in c["untraced"]],
+            "mismatched": [{"ratio": m["label"].upper(), "stated": m["stated"], "computed": m["computed"]} for m in mism]}}
     return out

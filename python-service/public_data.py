@@ -8,10 +8,13 @@ import re
 import json
 import logging
 import tempfile
+import time
 import httpx
 from typing import Optional, Dict, Any, List
 
 from finance_utils import derive_pat
+from identity import name_match
+from screener_http import SourceBusy, get as screener_get
 
 logger = logging.getLogger(__name__)
 
@@ -56,30 +59,83 @@ def fetch_stock_quote(symbol: str) -> dict:
 
 # ── Screener.in scraping ──────────────────────────────────────────────────────
 
-def _screener_search(query: str) -> Optional[str]:
-    """Return the Screener.in company slug for a symbol/name query."""
-    clean = re.sub(r'[^A-Za-z0-9]', '', query).upper()
-    for slug in [clean, query.upper().replace(' ', '-')]:
-        try:
-            resp = httpx.get(
-                f"{SCREENER_BASE}/company/{slug}/",
-                headers=HEADERS, timeout=8, follow_redirects=True
-            )
-            if resp.status_code == 200 and "screener.in" in str(resp.url):
-                return slug
-        except Exception:
-            pass
+_PAGE_TTL = 600
+_pages: Dict[str, tuple] = {}
+
+
+def _screener_page(slug: str) -> Optional[str]:
+    """Company page HTML, or None when there is no such company. Briefly cached: one
+    fetch used to request the same page three times, which brings the 429 on sooner."""
+    hit = _pages.get(slug)
+    if hit and time.time() - hit[0] < _PAGE_TTL:
+        return hit[1]
+    resp = screener_get(f"{SCREENER_BASE}/company/{slug}/", headers=HEADERS, timeout=15)
+    if resp.status_code != 200 or "/company/" not in str(resp.url):
+        return None
+    if len(_pages) >= 16:
+        _pages.pop(min(_pages, key=lambda k: _pages[k][0]), None)
+    _pages[slug] = (time.time(), resp.text)
+    return resp.text
+
+
+def _screener_has_page(slug: str) -> bool:
+    return bool(_screener_page(slug))
+
+
+def _screener_candidates(query: str) -> List[Dict[str, str]]:
+    """Screener's own company search: [{name, slug}]."""
     try:
-        from ddgs import DDGS
-        with DDGS() as d:
-            results = list(d.text(f"site:screener.in/company {query}", max_results=3))
-        for r in results:
-            m = re.search(r'screener\.in/company/([A-Z0-9&-]+)/', r.get("href", ""), re.IGNORECASE)
-            if m:
-                return m.group(1).upper()
-    except Exception:
-        pass
+        resp = httpx.get(f"{SCREENER_BASE}/api/company/search/", params={"q": query, "v": 3}, headers=HEADERS, timeout=8)
+        if resp.status_code == 429:
+            raise SourceBusy("Screener is limiting requests")
+        resp.raise_for_status()
+        rows = resp.json()
+    except SourceBusy:
+        raise
+    except Exception as e:
+        logger.warning(f"[Screener] company search failed for {query!r}: {e}")
+        return []
+    return [{"name": r["name"], "slug": _company_slug(r["url"])} for r in rows
+            if r.get("name") and _company_slug(r.get("url") or "")]
+
+
+def _resolve_slug(symbol: str, company_name: str = "") -> Optional[str]:
+    """Screener slug for an explicit ticker, else for a company whose listed name
+    matches. Never a best guess: this used to fall back to a web search, which gave
+    the unlisted Kala Private Limited the accounts of Tatva Chintan."""
+    ticker = re.sub(r"\.(NS|BO)$", "", (symbol or "").strip().upper())
+    if ticker and re.fullmatch(r"[A-Z0-9&-]{1,20}", ticker) and _screener_has_page(ticker):
+        return ticker
+    for name in filter(None, (company_name, symbol if " " in (symbol or "").strip() else "")):
+        # Screener matches on the listed name, so retry without the legal suffix.
+        short = re.sub(r"[\s,.]*\b(private|pvt|limited|ltd)\b\.?", "", name, flags=re.I).strip()
+        for q in dict.fromkeys((name, short)):
+            hit = next((c for c in _screener_candidates(q) if name_match(name, c["name"]) == "match"), None) if q else None
+            if hit:
+                return hit["slug"]
     return None
+
+
+def _page_company(soup) -> str:
+    h1 = soup.find("h1")
+    return h1.get_text(" ", strip=True) if h1 else ""
+
+
+def ensure_listed_name(financials: Dict[str, Any]) -> None:
+    """Fill company_info.listed_name for cases saved before it was recorded, so they
+    are checked against the borrower too. Best effort: left empty if Screener is down,
+    which the credit stance then treats as unconfirmed."""
+    ci = financials.get("company_info") or {}
+    m = re.search(r"/company/([^/]+)/", (financials.get("deep") or {}).get("url") or financials.get("screener_url") or "")
+    if ci.get("listed_name") or not m:
+        return
+    try:
+        html = _screener_page(m.group(1))
+    except SourceBusy:
+        return
+    if html:
+        from bs4 import BeautifulSoup
+        financials["company_info"] = {**ci, "listed_name": _page_company(BeautifulSoup(html, "lxml"))}
 
 
 def _parse_number(val: str) -> Optional[float]:
@@ -105,7 +161,7 @@ def _extract_table_section(soup, section_id: str) -> Dict[str, Dict[str, str]]:
         rows = table.find_all("tr")
         if len(rows) < 2:
             return {}
-        headers = [th.get_text(strip=True) for th in rows[0].find_all("th")]
+        headers = [re.sub(r"\s*\d+m$", "", th.get_text(" ", strip=True)) for th in rows[0].find_all("th")]
         data = {}
         for row in rows[1:]:
             cells = row.find_all("td")
@@ -122,8 +178,9 @@ def _extract_table_section(soup, section_id: str) -> Dict[str, Dict[str, str]]:
 
 
 def _annual_keys(row_data: Dict[str, str], n: int = N_YEARS) -> List[str]:
-    """Return last N annual year keys (Mar YYYY) sorted ascending."""
-    keys = sorted([k for k in row_data if re.match(r'Mar \d{4}$', k)])
+    """Last N annual keys, oldest first. Not only March: ABB closes in December."""
+    from screener_deep import _YEAR_RE, year_index
+    keys = sorted([k for k in row_data if _YEAR_RE.match(k)], key=year_index)
     return keys[-n:] if keys else []
 
 
@@ -140,17 +197,11 @@ def _latest(row_data: Dict[str, str]) -> Optional[float]:
 def fetch_screener_page(symbol: str, company_name: str = ""):
     """Fetch Screener.in page. Returns (slug, BeautifulSoup)."""
     from bs4 import BeautifulSoup
-    slug = _screener_search(symbol) or (company_name and _screener_search(company_name))
+    slug = _resolve_slug(symbol, company_name)
     if not slug:
         return None, None
-    url = f"{SCREENER_BASE}/company/{slug}/"
-    try:
-        resp = httpx.get(url, headers=HEADERS, timeout=15, follow_redirects=True)
-        resp.raise_for_status()
-        return slug, BeautifulSoup(resp.text, "lxml")
-    except Exception as e:
-        logger.warning(f"Screener page fetch failed for {slug}: {e}")
-        return slug, None
+    html = _screener_page(slug)
+    return slug, BeautifulSoup(html, "lxml") if html else None
 
 
 # Screener renders the peer table client-side from this endpoint, so the static
@@ -243,6 +294,8 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
     url = f"{SCREENER_BASE}/company/{slug}/"
     logger.info(f"[Screener] Extracting 3-year financials from {url}")
 
+    listed_name = _page_company(soup)
+
     # ── Extract all financial tables ──────────────────────────────────────
     pl_tbl  = _extract_table_section(soup, "profit-loss")
     bs_tbl  = _extract_table_section(soup, "balance-sheet")
@@ -272,7 +325,7 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
         return _year_values(rat_tbl.get(row_key, {}), year_keys)
 
     # ── P&L multi-year ─────────────────────────────────────────────────────
-    revenue      = _ys("Sales")
+    revenue      = _year_values(rev_row, year_keys)   # lenders report "Revenue"
     expenses     = _ys("Expenses")
     ebitda       = _ys("Operating Profit")
     opm_pct      = _ys("OPM %")
@@ -295,7 +348,7 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
     # ── Balance sheet multi-year ───────────────────────────────────────────
     equity_cap   = _ys_bs("Equity Capital")
     reserves     = _ys_bs("Reserves")
-    borrowings   = _ys_bs("Borrowings")
+    borrowings   = _ys_bs("Borrowings" if "Borrowings" in bs_tbl else "Borrowing")
     other_liab   = _ys_bs("Other Liabilities")
     total_liab   = _ys_bs("Total Liabilities")
     fixed_assets = _ys_bs("Fixed Assets")
@@ -414,21 +467,16 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
     if "Promoters" in sh_tbl:
         vals = sh_tbl["Promoters"]
         # Latest quarterly value
-        q_keys = sorted([k for k in vals if not re.match(r'Mar \d{4}$', k)])
-        if q_keys:
-            promoter_holding = _parse_number(vals[q_keys[-1]])
-        else:
-            a_keys = sorted(vals.keys())
-            if a_keys:
-                promoter_holding = _parse_number(vals[a_keys[-1]])
-        # Trend (last 4 quarters or years)
-        all_keys = sorted(vals.keys())[-4:]
+        # Page order is oldest first; sorting the labels put "Sep 2025" after "Dec 2025".
+        all_keys = list(vals)[-4:]
+        if all_keys:
+            promoter_holding = _parse_number(vals[all_keys[-1]])
         promoter_trend = [{"period": k, "pct": _parse_number(vals[k])} for k in all_keys]
 
     fiis_holding = None
     if "FIIs" in sh_tbl:
         vals = sh_tbl["FIIs"]
-        latest_key = sorted(vals.keys())[-1] if vals else None
+        latest_key = list(vals)[-1] if vals else None
         if latest_key:
             fiis_holding = _parse_number(vals[latest_key])
 
@@ -464,7 +512,9 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
     deep: Dict[str, Any] = {}
     try:
         from screener_deep import fetch_deep
-        deep = fetch_deep(slug)
+        deep = fetch_deep(slug, _screener_page(slug))
+    except SourceBusy:
+        raise  # half a spread gives wrong ratios; the RM is asked to retry
     except Exception as e:  # noqa: BLE001 — enrichment only
         logger.warning(f"[Screener] deep fetch failed for {slug}: {e}")
 
@@ -485,11 +535,13 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
 
         # ── Company profile ────────────────────────────────────────────────
         "company_info": {
-            "name": company_name or symbol,
-            "symbol": symbol.upper(),
+            "name": company_name or listed_name or symbol,
+            "listed_name": listed_name,   # whose accounts these are — compared with the borrower
+            "symbol": slug,
             "financial_year": current_year,
             "previous_year": previous_year,
             "about": about_text,
+            "industry": deep.get("industry") or None,
             "key_points": key_points[:10],
             "recent_announcements": recent_announcements,
             "promoter_holding": promoter_holding,
@@ -615,13 +667,13 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
         # ── Historical series (5 years for trend chart) ────────────────────
         "historical_trends": {
             "revenue":  [{"year": k, "value": _parse_number(rev_row.get(k))}
-                         for k in sorted([x for x in rev_row if re.match(r'Mar \d{4}$', x)])[-5:]],
+                         for k in _annual_keys(rev_row, 5)],
             "pat":      [{"year": k, "value": _parse_number(pl_tbl.get("Net Profit", {}).get(k))}
-                         for k in sorted([x for x in pl_tbl.get("Net Profit", {}) if re.match(r'Mar \d{4}$', x)])[-5:]],
-            "debt":     [{"year": k, "value": _parse_number(bs_tbl.get("Borrowings", {}).get(k))}
-                         for k in sorted([x for x in bs_tbl.get("Borrowings", {}) if re.match(r'Mar \d{4}$', x)])[-5:]],
+                         for k in _annual_keys(rev_row, 5)],
+            "debt":     [{"year": k, "value": _parse_number((bs_tbl.get("Borrowings") or bs_tbl.get("Borrowing") or {}).get(k))}
+                         for k in _annual_keys(rev_row, 5)],
             "roce":     [{"year": k, "value": _parse_number(rat_tbl.get("ROCE %", {}).get(k))}
-                         for k in sorted([x for x in rat_tbl.get("ROCE %", {}) if re.match(r'Mar \d{4}$', x)])[-5:]],
+                         for k in _annual_keys(rev_row, 5)],
         },
 
         # ── Shareholding ───────────────────────────────────────────────────
@@ -831,7 +883,8 @@ def fetch_bse_annual_reports_multi(symbol: str, company_name: str = "", n_years:
 
 # ── Main entry point ──────────────────────────────────────────────────────────
 
-def fetch_all_public_data(symbol: str, company_name: str = "", industry: str = "") -> dict:
+def fetch_all_public_data(symbol: str, company_name: str = "", industry: str = "",
+                          with_annual_report: bool = False) -> dict:
     logger.info(f"[PublicData] Fetching data for symbol={symbol} company={company_name}")
     result = {
         "symbol": symbol, "is_listed": False,
@@ -869,7 +922,8 @@ def fetch_all_public_data(symbol: str, company_name: str = "", industry: str = "
         result["peers"] = peers
         result["is_listed"] = True
 
-    ar_path = fetch_bse_annual_report(symbol, company_name)
+    # 15-20 MB; the caller must delete the file, so only fetch it when it is used.
+    ar_path = fetch_bse_annual_report(symbol, company_name) if with_annual_report else None
     if ar_path:
         result["annual_report_path"] = ar_path
         result["is_listed"] = True

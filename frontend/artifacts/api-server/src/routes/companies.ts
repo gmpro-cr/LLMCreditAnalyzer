@@ -60,7 +60,13 @@ function extractTableYears(
 
 async function searchScreener(q: string) {
   const url = `${BASE}/api/company/search/?q=${encodeURIComponent(q)}&v=3`;
-  const resp = await fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(6000) });
+  const get = () => fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(6000) });
+  let resp = await get();
+  if (resp.status === 429) {
+    // Rate-limited: an empty list would read as "no such company".
+    await new Promise((r) => setTimeout(r, 1500));
+    resp = await get();
+  }
   if (!resp.ok) throw new Error(`Screener returned ${resp.status}`);
   const raw = (await resp.json()) as Array<{ id?: number; name?: string; url?: string }>;
   return raw
@@ -89,7 +95,8 @@ async function searchNSE(q: string) {
 }
 
 router.get("/search", async (req, res) => {
-  const q = String(req.query.q ?? "").trim();
+  // Screener lists plain tickers: "INFY.NS" finds nothing, "INFY" does.
+  const q = String(req.query.q ?? "").trim().replace(/\.(NS|BO)$/i, "");
   if (!q || q.length < 2) return res.json([]);
 
   // Try Screener first, fall back to NSE
@@ -125,8 +132,14 @@ router.get("/data", async (req, res) => {
       const html = await alt.text();
       return res.json(await parseScreenerPage(html, ticker, altUrl));
     }
-    const html = await resp.text();
-    return res.json(await parseScreenerPage(html, ticker, pageUrl));
+    const data = await parseScreenerPage(await resp.text(), ticker, pageUrl);
+    if (!data.financialHistory.length || data.financialHistory[0].year.includes("(S)")) {
+      // No consolidated accounts: the page is empty, or repeats the standalone years as "(S)".
+      const altUrl = `${BASE}/company/${slug}/`;
+      const alt = await fetch(altUrl, { headers: HEADERS });
+      if (alt.ok) return res.json(await parseScreenerPage(await alt.text(), ticker, altUrl));
+    }
+    return res.json(data);
   } catch (err) {
     logger.error({ err, ticker }, "Company data fetch failed");
     return res.status(502).json({ error: "Failed to fetch company data" });
@@ -149,14 +162,9 @@ async function parseScreenerPage(
     clean($("#about p").first().text()) ||
     clean($(".sub.text").first().text());
 
-  let sector: string | undefined;
-  let industry: string | undefined;
-  $(".company-profile .company-links a, .company-links a").each((_, a) => {
-    const href = $(a).attr("href") ?? "";
-    const text = clean($(a).text());
-    if (href.includes("/industries/")) industry = text;
-    else if (href.includes("/screen/")) sector = sector ?? text;
-  });
+  // Screener's classification links, e.g. title="Industry" → "Iron & Steel".
+  const sector = clean($('a[title="Broad Industry"]').first().text()) || undefined;
+  const industry = clean($('a[title="Industry"]').first().text()) || undefined;
 
   const ratios: Record<string, number | undefined> = {};
   $("#top-ratios li").each((_, li) => {

@@ -13,7 +13,8 @@ Conventions
 - DSCR = (PAT + Dep + Interest) / (Interest + term debt / 5 + proposed TL
   principal) — finance_utils.dscr, the same basis as the rest of the engine.
 - Projections are deliberately conservative and exclude other income and
-  exceptional items.
+  exceptional items. Existing debt carries its historical finance cost; the proposed
+  facility carries its own rate (RM input, else 9%).
 """
 from typing import Any, Dict, List, Optional
 
@@ -21,6 +22,9 @@ from finance_utils import EXISTING_DEBT_AMORT_YEARS, TL_TENOR_YEARS, as_number
 from finance_utils import dscr as _dscr
 
 WC_TYPES = ("working_capital", "cash_credit", "overdraft", "wc", "cc", "od")
+# Non-fund-based limits: contingent, so no drawdown, no interest and no scheduled
+# principal. They used to fall through to the term-loan path and were amortised.
+NFB_TYPES = ("letter_of_credit", "bank_guarantee", "lc", "bg")
 MAX_PROJ_YEARS = 7
 
 
@@ -48,7 +52,8 @@ def facility_terms(facility: Dict[str, Any], rm: Optional[Dict[str, Any]] = None
     facility = facility or {}
     amount_cr = (as_number(facility.get("amount_inr")) or 0.0) / 1e7
     ftype = str(facility.get("type") or "term_loan").lower()
-    is_wc = ftype in WC_TYPES
+    is_nfb = ftype in NFB_TYPES
+    is_wc = ftype in WC_TYPES or is_nfb  # revolving: no repayment schedule
     prop = ((rm or {}).get("proposal") or {})
     tenor_m = as_number(prop.get("tenor_months"))
     moratorium_m = as_number(prop.get("moratorium_months")) or 0.0
@@ -56,7 +61,9 @@ def facility_terms(facility: Dict[str, Any], rm: Optional[Dict[str, Any]] = None
     moratorium_y = int(moratorium_m // 12)
     repay_years = max(1, tenor_y - moratorium_y)
     return {
-        "type": ftype, "amount_cr": round(amount_cr, 2), "is_wc": is_wc,
+        "type": ftype, "amount_cr": round(amount_cr, 2), "is_wc": is_wc, "is_nfb": is_nfb,
+        # What the facility adds to funded debt (nil for LC / BG until devolvement).
+        "funded_cr": 0.0 if is_nfb else round(amount_cr, 2),
         "tenor_years": tenor_y, "tenor_from_rm": bool(tenor_m),
         "moratorium_years": moratorium_y,
         "annual_principal": 0.0 if is_wc else round(amount_cr / repay_years, 2),
@@ -76,9 +83,11 @@ def actuals(deep: Dict[str, Any]) -> List[Dict[str, Any]]:
         lt = _sum(g("lt_borrowings"), g("lease_liabilities"))
         st = g("st_borrowings")
         debt = g("borrowings") if g("borrowings") is not None else _sum(lt, st)
+        if lt is None and st is None and debt:
+            lt = debt  # split unknown: assume all of it is repayable, never none of it
         ca = _sum(g("inventories"), g("receivables"), g("cash"), g("loans_advances"), g("other_asset_items"))
         cl_ex_bank = _sum(g("trade_payables"), g("advance_from_customers"), g("other_liability_items"))
-        cl = _sum(st, cl_ex_bank)
+        cl = _sum(st, cl_ex_bank) if st is not None or not debt else None
         tol = (g("total_assets") - nw) if g("total_assets") is not None and nw is not None else None
         prev_sales = _v(rows, "sales", i - 1)
         out.append({
@@ -98,8 +107,8 @@ def actuals(deep: Dict[str, Any]) -> List[Dict[str, Any]]:
             "current_ratio": _div(ca, cl), "nwc": (round(ca - cl, 2) if ca is not None and cl is not None else None),
             "inventory_days": g("inventory_days"), "debtor_days": g("debtor_days"),
             "payable_days": g("payable_days"), "ccc": g("cash_conversion_cycle"),
-            "debt_ebitda": _div(debt, ebitda), "term_debt_ebitda": _div(lt, ebitda),
-            "debt_equity": _div(debt, nw), "tol_tnw": _div(tol, nw),
+            "debt_ebitda": _cover(debt, ebitda), "term_debt_ebitda": _cover(lt, ebitda),
+            "debt_equity": _cover(debt, nw), "tol_tnw": _cover(tol, nw),
             "icr": _div(ebitda, interest), "roce": g("roce_pct"),
             "cfo": g("cfo"), "capex": g("capex_fixed_assets"),
             "fcf": _sum(g("cfo"), g("capex_fixed_assets")),
@@ -107,6 +116,50 @@ def actuals(deep: Dict[str, Any]) -> List[Dict[str, Any]]:
             "dividend_payout_pct": g("dividend_payout_pct"),
         })
     return out
+
+
+FI_LABEL = {"bank": "bank", "nbfc": "finance company", "insurer": "insurance company"}
+# Measures of a trading or manufacturing business. For a lender, interest is the cost of
+# goods and debt is the raw material, so these come out absurd (DSCR of 60x) or empty.
+_CORPORATE = ("ebitda", "ebitda_margin", "cash_accruals", "term_debt", "st_debt", "current_assets", "current_liabilities",
+              "cl_ex_bank", "current_ratio", "nwc", "inventory_days", "debtor_days", "payable_days", "ccc", "debt_ebitda",
+              "term_debt_ebitda", "tol_tnw", "icr", "roce", "capex", "fcf", "wc_change", "dscr", "facr")
+
+
+def fi_kind(deep: Dict[str, Any]) -> Optional[str]:
+    """'bank' | 'nbfc' | 'insurer' | None. Cases saved before this was recorded are
+    recognised by a P&L with interest but no operating profit in any year."""
+    if deep.get("fi"):
+        return deep["fi"]
+    r = deep.get("rows") or {}
+    empty = lambda k: not any(v is not None for v in r.get(k) or [])  # noqa: E731
+    return "nbfc" if "fi" not in deep and not empty("sales") and empty("ebitda") and not empty("interest") else None
+
+
+def fi_actuals(act: List[Dict[str, Any]], deep: Dict[str, Any], kind: str) -> List[Dict[str, Any]]:
+    """The reported years with lender measures in place of corporate ones."""
+    rows = deep.get("rows") or {}
+    prev: Dict[str, Any] = {}
+    for i, a in enumerate(act):
+        a.update({k: None for k in _CORPORATE})
+        dep, assets = _v(rows, "deposits", i), _v(rows, "total_assets", i)
+        funds = _sum(a["total_debt"], dep)
+        avg = lambda now, key: (now + prev[key]) / 2 if now is not None and prev.get(key) is not None else now  # noqa: E731
+        a.update({"deposits": dep, "funds": funds, "assets": assets,
+                  "interest_share": _pct(a["interest"], a["sales"]) if a["interest"] else None,
+                  "gearing": None if kind == "insurer" else _cover(funds, a["net_worth"]),
+                  "nii": round(a["sales"] - a["interest"], 1) if kind != "insurer" and a["sales"] is not None and a["interest"] is not None else None,
+                  "roa": _pct(a["pat"], avg(assets, "assets")), "roe": _pct(a["pat"], avg(a["net_worth"], "net_worth")),
+                  "cost_of_funds": _pct(a["interest"], avg(funds, "funds")) if kind != "insurer" else None})
+        a["debt_equity"] = None
+        prev = a
+    return act
+
+
+def _cover(n, d) -> Optional[float]:
+    """A "times" ratio over net worth or EBITDA. With a negative base the result is a
+    negative number that passes any ceiling ("TOL/TNW -6.36x: Complied"), so: None."""
+    return _div(n, d) if d is not None and d > 0 else None
 
 
 def _cagr(first, last, n) -> Optional[float]:
@@ -149,7 +202,8 @@ def project(act: List[Dict[str, Any]], fac: Dict[str, Any], years: int = 2) -> D
     ex_principal = term0 / EXISTING_DEBT_AMORT_YEARS
     tl_out, term = 0.0, term0
     nw, tol = (last["net_worth"] or 0.0), (last["tol"] or 0.0)
-    debt_prev = last["total_debt"] or 0.0
+    debt_prev = ex_prev = last["total_debt"] or 0.0
+    fac_rate = fac["rate_pct"] / 100
     rows = []
     tail = str(last["year"])[-4:]
     base_year = int(tail) if tail.isdigit() else 2026
@@ -163,9 +217,13 @@ def project(act: List[Dict[str, Any]], fac: Dict[str, Any], years: int = 2) -> D
         tl_out = tl_open - tl_principal
         ex_paid = min(ex_principal, term) if t <= EXISTING_DEBT_AMORT_YEARS else 0.0
         term -= ex_paid
-        wc_extra = fac["amount_cr"] if fac["is_wc"] else 0.0
-        debt = term + st + tl_out + wc_extra
-        interest = rate * (debt_prev + debt) / 2
+        wc_extra = fac["funded_cr"] if fac["is_wc"] else 0.0
+        existing = term + st
+        debt = existing + tl_out + wc_extra
+        new_avg = (tl_open + tl_out) / 2 + wc_extra
+        avg_debt = (ex_prev + existing) / 2 + new_avg
+        interest = rate * (ex_prev + existing) / 2 + fac_rate * new_avg
+        ex_prev = existing
         pbt = ebitda - dep - interest
         pat = pbt * (1 - tax) if pbt > 0 else pbt
         nw += pat * (1 - payout) if pat > 0 else pat
@@ -180,19 +238,22 @@ def project(act: List[Dict[str, Any]], fac: Dict[str, Any], years: int = 2) -> D
             "cash_accruals": round(pat + dep, 1),
             "net_worth": round(nw, 1), "term_debt": round(term + tl_out, 1), "st_debt": round(st + wc_extra, 1),
             "total_debt": round(debt, 1), "tol": round(tol, 1),
-            "debt_ebitda": _div(debt, ebitda), "term_debt_ebitda": _div(term + tl_out, ebitda),
-            "debt_equity": _div(debt, nw), "tol_tnw": _div(tol, nw), "icr": _div(ebitda, interest),
+            "debt_ebitda": _cover(debt, ebitda), "term_debt_ebitda": _cover(term + tl_out, ebitda),
+            "debt_equity": _cover(debt, nw), "tol_tnw": _cover(tol, nw), "icr": _div(ebitda, interest),
             "net_block": last["net_block"],
             "principal_existing": round(ex_paid, 1), "principal_tl": round(tl_principal, 1),
             "tl_opening": round(tl_open, 1), "tl_closing": round(tl_out, 1),
-            "tl_interest": round(rate * (tl_open + tl_out) / 2, 1),
+            "tl_interest": round(fac_rate * (tl_open + tl_out) / 2, 2),
             "dscr": _div(pat + dep + interest, interest + principal),
+            # Unrounded inputs, so the sensitivity base case equals this row exactly.
+            "_raw": {"sales": sales, "margin": m, "dep": dep, "interest": interest, "principal": principal,
+                     "avg_debt": avg_debt, "tax": tax},
         })
         debt_prev = debt
     return {"rows": rows, "assumptions": {
         "sales_growth_pct": round(g * 100, 1), "hist_cagr_pct": round(cagr * 100, 1) if cagr is not None else None,
         "ebitda_margin_pct": round(m * 100, 1), "tax_rate_pct": round(tax * 100, 1),
-        "dividend_payout_pct": round(payout * 100, 1), "interest_rate_pct": round(rate * 100, 2),
+        "dividend_payout_pct": round(payout * 100, 1), "interest_rate_pct": round(rate * 100, 2), "facility_rate_pct": fac["rate_pct"],
         "existing_term_debt_cr": round(term0, 1), "existing_principal_pa_cr": round(ex_principal, 1),
         "wc_lines_cr": round(st, 1),
     }}
@@ -224,13 +285,18 @@ def assess(act: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     pats = [a["pat"] for a in act[-3:] if a["pat"] is not None]
     c = (cagr or 0) * 100
     em = last["ebitda_margin"] or 0
-    de, ds, tt = last["debt_ebitda"] or 99, last.get("dscr") or 0, last["tol_tnw"] or 99
+    # None (negative base or no data) ranks as worst; 0.0 is a debt-free borrower, the best case.
+    de, tt = (99 if last[k] is None else last[k] for k in ("debt_ebitda", "tol_tnw"))
+    ds = last.get("dscr") or 0
+    shown = lambda k: "not meaningful" if last[k] is None else f"{last[k]:.2f}x"  # noqa: E731
     cr = last["current_ratio"] or 0
-    cfo_pos = all((a["cfo"] or 0) > 0 for a in act[-3:])
+    cfos = [a["cfo"] for a in act[-3:] if a["cfo"] is not None]  # a missing year is not a negative one
+    cfo_pos = bool(cfos) and all(v > 0 for v in cfos)
+    span = f"of the last {len(cfos)} reported years" if len(cfos) > 1 else "latest reported year"
     ccc = last.get("ccc")
     # A negative cash-conversion cycle (suppliers fund the business — FMCG) makes a
     # sub-1x current ratio structural rather than a liquidity weakness.
-    negative_wc = ccc is not None and ccc < 0 and cfo_pos and (last["debt_ebitda"] or 99) < 1.0
+    negative_wc = ccc is not None and ccc < 0 and cfo_pos and de < 1.0
     return {
         "sales": {"rating": _band(c >= 10 and (last["sales_growth"] or 0) >= 0, c >= 0),
                   "basis": f"3-yr sales CAGR {c:.1f}%, latest YoY {last['sales_growth'] or 0:.1f}%"},
@@ -240,16 +306,18 @@ def assess(act: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
             "basis": f"EBITDA margin {em:.1f}% (3-yr avg {avg_m:.1f}%), "
                      f"PAT {'positive' if (last['pat'] or 0) > 0 else 'negative'} in latest year"},
         "leverage": {"rating": _band(de <= 2 and ds >= 1.5 and tt <= 1.5, de <= 3.5 and ds >= 1.25 and tt <= 3),
-                     "basis": f"Total debt/EBITDA {de:.2f}x, pro forma DSCR {ds:.2f}x, TOL/TNW {tt:.2f}x"},
+                     "basis": f"Total debt/EBITDA {shown('debt_ebitda')}, pro forma DSCR {ds:.2f}x, TOL/TNW {shown('tol_tnw')}"},
         # Bank bands: >= 1.33x (Tandon II benchmark) strong, >= 1.0x moderate.
-        "liquidity": ({"rating": "Strong",
+        "liquidity": ({"rating": "Strong", "structural": True,
                        "basis": f"Negative cash-conversion cycle ({ccc:.0f} days) — suppliers fund working capital; "
-                                f"current ratio {cr:.2f}x is structural; operating cash flow positive in each of the last 3 years; "
+                                f"current ratio {shown('current_ratio')} is structural; operating cash flow positive in each {span}; "
                                 f"debt/EBITDA {last['debt_ebitda']:.2f}x"}
                       if negative_wc else
+                      {"rating": "Not available", "basis": "current assets and liabilities are not in the source data"}
+                      if last["current_ratio"] is None else
                       {"rating": _band(cr >= 1.33 and cfo_pos, cr >= 1.0 and cfo_pos),
                        "basis": f"Current ratio {cr:.2f}x (approx., Screener classification); operating cash "
-                                f"flow {'positive in each' if cfo_pos else 'negative in at least one'} of the last 3 years"}),
+                                + (f"flow {'positive in each' if cfo_pos else 'negative in at least one'} {span}" if cfos else "flow not available")}),
     }
 
 
@@ -272,20 +340,17 @@ def sensitivity(proj: Dict[str, Any]) -> List[Dict[str, Any]]:
     if not rows:
         return []
     p1 = rows[0]
-    a = proj["assumptions"]
-    tax = a["tax_rate_pct"] / 100
-    principal = p1["principal_existing"] + p1["principal_tl"]
+    r, tax = p1["_raw"], p1["_raw"]["tax"]
     out = []
     for name, ds, dm, dr in SCENARIOS:
-        sales = p1["sales"] * (1 + ds)
-        ebitda = sales * (p1["ebitda_margin"] + dm) / 100
-        rate = a["interest_rate_pct"]
-        interest = p1["interest"] * (rate + dr) / rate if rate else p1["interest"]
-        pbt = ebitda - p1["depreciation"] - interest
+        sales = r["sales"] * (1 + ds)
+        ebitda = sales * (r["margin"] + dm / 100)
+        interest = r["interest"] + r["avg_debt"] * dr / 100
+        pbt = ebitda - r["dep"] - interest
         pat = pbt * (1 - tax) if pbt > 0 else pbt
         out.append({"scenario": name, "sales": round(sales, 1), "ebitda": round(ebitda, 1), "pat": round(pat, 1),
                     "icr": _div(ebitda, interest),
-                    "dscr": _div(pat + p1["depreciation"] + interest, interest + principal)})
+                    "dscr": _div(pat + r["dep"] + interest, interest + r["principal"])})
     return out
 
 
@@ -299,7 +364,7 @@ def mpbf(last: Dict[str, Any], fac: Dict[str, Any]) -> Dict[str, Any]:
     margin = 0.25 * ca
     mpbf_v = wcg - margin
     existing = last.get("st_debt") or 0.0
-    proposed = fac["amount_cr"] if fac["is_wc"] else 0.0
+    proposed = fac["funded_cr"] if fac["is_wc"] else 0.0
     return {"year": last.get("year"), "current_assets": round(ca, 1), "cl_ex_bank": round(cl_x, 1),
             "wcg": round(wcg, 1), "margin_25pct_ca": round(margin, 1), "mpbf": round(mpbf_v, 1),
             "existing_wc_borrowings": round(existing, 1), "proposed": round(proposed, 1),
@@ -309,6 +374,10 @@ def mpbf(last: Dict[str, Any], fac: Dict[str, Any]) -> Dict[str, Any]:
 def build(deep: Dict[str, Any], facility: Dict[str, Any], rm: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     fac = facility_terms(facility, rm)
     act = actuals(deep)
+    kind = fi_kind(deep)
+    if kind:
+        return {"basis": deep.get("basis", "Consolidated"), "facility": fac, "actuals": fi_actuals(act, deep, kind), "fi": kind,
+                "projections": {}, "assessment": {}, "sensitivity": [], "mpbf": {}}
     with_dscr(act, fac)
     n_proj = 2 if fac["is_wc"] else min(max(2, fac["tenor_years"]), MAX_PROJ_YEARS)
     proj = project(act, fac, n_proj)

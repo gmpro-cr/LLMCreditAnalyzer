@@ -94,11 +94,14 @@ export async function insertSections(rows: Record<string, unknown>[]) {
 }
 
 export async function bulkUpdateSections(caseId: number, updates: { sectionKey: string; values: Record<string, unknown> }[]) {
-  for (const { sectionKey, values } of updates) {
-    await supabase.from("memo_sections")
+  // Supabase returns errors instead of throwing. They were dropped here, so a failed
+  // write was reported to the RM as "Draft ready" over the previous text.
+  const results = await Promise.all(updates.map(({ sectionKey, values }) =>
+    supabase.from("memo_sections")
       .update({ ...values, updated_at: new Date().toISOString() })
-      .eq("case_id", caseId).eq("section_key", sectionKey);
-  }
+      .eq("case_id", caseId).eq("section_key", sectionKey)));
+  const failed = results.find((r) => r.error);
+  if (failed?.error) throw failed.error;
 }
 
 // ── Risk Flags ────────────────────────────────────────────────────────────
@@ -169,8 +172,10 @@ export async function deleteCaseDocument(id: number) {
 // ── Case Extracted Data ───────────────────────────────────────────────────
 
 export async function getCaseExtractedData(caseId: number) {
-  const { data } = await supabase
-    .from("case_extracted_data").select("*").eq("case_id", caseId).single();
+  const { data, error } = await supabase
+    .from("case_extracted_data").select("*").eq("case_id", caseId).maybeSingle();
+  // No row is normal for a new case; an unreachable database is not "no data".
+  if (error) throw error;
   return data ?? null;
 }
 

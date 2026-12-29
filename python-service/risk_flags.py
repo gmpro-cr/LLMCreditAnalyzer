@@ -18,7 +18,7 @@ RATIO_RISK_RULES = [
     ("tol_tnw",             "gt", 4.0,  "high",   "High TOL/TNW",
      "TOL/TNW of {val:.2f}x is elevated, suggesting high total outside liabilities relative to net worth."),
     ("interest_coverage",   "lt", 1.5,  "high",   "Weak Interest Coverage",
-     "Interest coverage of {val:.2f}x is critically low — EBIT barely covers interest obligations."),
+     "Interest coverage of {val:.2f}x is critically low — EBITDA barely covers interest obligations."),
     ("interest_coverage",   "lt", 2.5,  "medium", "Thin Interest Coverage",
      "Interest coverage of {val:.2f}x is below the comfortable 2.5x benchmark."),
     ("dscr",                "lt", 1.0,  "high",   "DSCR Below 1.0x",
@@ -125,3 +125,55 @@ def generate_risk_flags(ratios: Dict[str, float], financials: Dict[str, Any]) ->
     order = {"high": 0, "medium": 1, "low": 2}
     flags.sort(key=lambda f: order.get(f["severity"], 3))
     return flags
+
+
+def _fy(row: Dict[str, Any]) -> str:
+    return "FY" + str(row.get("year", ""))[-2:]
+
+
+def trend_flags(cm: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Signals across years and into the projections, which the latest-year ratio
+    rules cannot see. Input: the cma.build() result."""
+    act = cm.get("actuals") or []
+    out: List[Dict[str, Any]] = []
+
+    def add(severity, title, description, key, value):
+        out.append({"severity": severity, "title": title, "description": description,
+                    "ratio_key": key, "value": round(value, 2)})
+
+    def series(key, n):
+        vals = [a.get(key) for a in act[-n:]]
+        return vals if len(vals) == n and all(v is not None for v in vals) else None
+
+    proj = [(r["dscr"], r["year"]) for r in (cm.get("projections") or {}).get("rows") or [] if r.get("dscr") is not None]
+    if proj and min(proj)[0] < 1.25:
+        low, year = min(proj)
+        add("high", "Projected DSCR Shortfall",
+            f"Projected DSCR falls to {low:.2f}x in {year}, against the 1.25x benchmark.", "dscr_projected", low)
+
+    fcf = series("fcf", 3)
+    if fcf and all(v < 0 for v in fcf):
+        add("medium", "Negative Free Cash Flow",
+            f"Free cash flow was negative in each of the last 3 years (₹{abs(sum(fcf)):,.0f} Cr in total over {_fy(act[-3])}–{_fy(act[-1])}): capex is being "
+            "funded by borrowings or cash reserves.", "fcf", fcf[-1])
+
+    debt, ebitda = series("total_debt", 2), series("ebitda", 2)
+    if debt and ebitda and debt[0] > 0 and ebitda[0] > 0 and (act[-1].get("debt_ebitda") or 0) >= 1:
+        dg, eg = debt[1] / debt[0] - 1, ebitda[1] / ebitda[0] - 1
+        if dg > 0.4 and dg > eg:
+            add("medium", "Rapid Debt Build-up",
+                f"Total debt rose {dg * 100:.0f}% in the latest year (₹{debt[0]:,.0f} Cr to ₹{debt[1]:,.0f} Cr) against "
+                f"EBITDA growth of {eg * 100:.0f}%.", "debt_growth", dg * 100)
+
+    margins = [a["ebitda_margin"] for a in act if a.get("ebitda_margin") is not None]
+    if len(margins) >= 4 and max(margins) - min(margins) >= 8:
+        add("medium", "Volatile Margins",
+            f"EBITDA margin ranged from {min(margins):.1f}% to {max(margins):.1f}% over {len(margins)} years, so a single "
+            "year's margin is a weak guide to repayment capacity.", "margin_range", max(margins) - min(margins))
+
+    days = series("debtor_days", 4)
+    if days and days[0] > 0 and days[-1] >= 60 and days[-1] / days[0] >= 1.4:
+        add("medium", "Lengthening Debtor Cycle",
+            f"Debtor days rose from {days[0]:.0f} to {days[-1]:.0f} in three years: check debtor ageing and disputed or "
+            "government receivables.", "debtor_days_trend", days[-1] - days[0])
+    return out
