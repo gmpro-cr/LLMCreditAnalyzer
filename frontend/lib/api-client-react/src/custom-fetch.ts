@@ -242,7 +242,9 @@ export class ResponseParseError extends Error {
 // The agent_* codes come from starting a credit-agent run: a retried start
 // can launch a second 10-20 minute investigation if the first one was
 // accepted but answered slowly, and "not configured" never recovers.
-const TERMINAL_ERROR_CODES = new Set(["database_unavailable", "agent_not_configured", "agent_refused", "agent_unreachable"]);
+// company_lookup_failed: the server has already retried, and the RM is waiting
+// at the search box with a "Search again" button.
+const TERMINAL_ERROR_CODES = new Set(["database_unavailable", "agent_not_configured", "agent_refused", "agent_unreachable", "company_lookup_failed"]);
 
 /**
  * Peek at an error body to see whether the server flagged the failure as
