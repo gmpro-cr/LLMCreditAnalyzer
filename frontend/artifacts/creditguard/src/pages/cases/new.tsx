@@ -144,6 +144,8 @@ export default function NewCase() {
   const [suggestions, setSuggestions] = useState<CompanySuggestion[]>([]);
   const [isSuggestionsOpen, setIsSuggestionsOpen] = useState(false);
   const [isSearching, setIsSearching] = useState(false);
+  const [searchFailed, setSearchFailed] = useState(false);
+  const [searchAttempt, setSearchAttempt] = useState(0);
   const [isFetchingData, setIsFetchingData] = useState(false);
   const [selectedCompany, setSelectedCompany] = useState<CompanyPublicData | null>(null);
   const searchRef = useRef<HTMLDivElement>(null);
@@ -163,16 +165,22 @@ export default function NewCase() {
     }
     let stale = false;
     setIsSearching(true);
+    setSearchFailed(false);
     searchCompanies({ q: debouncedQuery })
       .then((data) => {
         if (stale) return;
         setSuggestions(data ?? []);
         setIsSuggestionsOpen(true);
       })
-      .catch(() => { if (!stale) setSuggestions([]); })
+      .catch(() => {
+        if (stale) return;
+        setSuggestions([]);
+        setSearchFailed(true);
+        setIsSuggestionsOpen(true);
+      })
       .finally(() => { if (!stale) setIsSearching(false); });
     return () => { stale = true; setIsSearching(false); };
-  }, [debouncedQuery]);
+  }, [debouncedQuery, searchAttempt]);
 
   useEffect(() => {
     function handleClick(e: MouseEvent) {
@@ -382,7 +390,17 @@ export default function NewCase() {
 
             {isSuggestionsOpen && debouncedQuery.length >= 2 && suggestions.length === 0 && !isSearching && (
               <div className="absolute z-50 top-full left-0 right-0 mt-1 bg-popover border rounded-lg shadow-md px-4 py-3 text-sm text-muted-foreground">
-                No listed companies found for &ldquo;{debouncedQuery}&rdquo;. Try the NSE ticker, such as RELIANCE or INFY.
+                {searchFailed ? (
+                  <span role="alert">
+                    Company search is unavailable right now.{" "}
+                    <button type="button" onClick={() => setSearchAttempt((n) => n + 1)} className="font-medium text-primary underline underline-offset-2">
+                      Search again
+                    </button>{" "}
+                    or fill in the details below.
+                  </span>
+                ) : (
+                  <>No listed companies found for &ldquo;{debouncedQuery}&rdquo;. Try the NSE ticker, such as RELIANCE or INFY.</>
+                )}
               </div>
             )}
           </div>

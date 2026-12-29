@@ -58,15 +58,22 @@ function extractTableYears(
   return years;
 }
 
-async function searchScreener(q: string) {
-  const url = `${BASE}/api/company/search/?q=${encodeURIComponent(q)}&v=3`;
-  const get = () => fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(6000) });
-  let resp = await get();
-  if (resp.status === 429) {
-    // Rate-limited: an empty list would read as "no such company".
-    await new Promise((r) => setTimeout(r, 1500));
+/** Screener drops or rate-limits the odd request, so one failure gets a second try. */
+async function screenerFetch(url: string, timeoutMs = 15000): Promise<Response> {
+  const get = () => fetch(url, { headers: HEADERS, signal: AbortSignal.timeout(timeoutMs) });
+  let resp: Response | undefined;
+  try {
     resp = await get();
+    if (resp.status !== 429 && resp.status < 500) return resp;
+  } catch (err) {
+    logger.warn({ err, url }, "Screener request failed, retrying");
   }
+  await new Promise((r) => setTimeout(r, resp ? 1500 : 300));
+  return get();
+}
+
+async function searchScreener(q: string) {
+  const resp = await screenerFetch(`${BASE}/api/company/search/?q=${encodeURIComponent(q)}&v=3`, 6000);
   if (!resp.ok) throw new Error(`Screener returned ${resp.status}`);
   const raw = (await resp.json()) as Array<{ id?: number; name?: string; url?: string }>;
   return raw
@@ -80,39 +87,17 @@ async function searchScreener(q: string) {
     .slice(0, 8);
 }
 
-async function searchNSE(q: string) {
-  const url = `https://scanresults.nseindia.com/search/companySearch?searchText=${encodeURIComponent(q)}`;
-  const resp = await fetch(url, {
-    headers: { ...HEADERS, Referer: "https://www.nseindia.com/" },
-    signal: AbortSignal.timeout(6000),
-  });
-  if (!resp.ok) throw new Error(`NSE returned ${resp.status}`);
-  const raw = (await resp.json()) as Array<{ companyName?: string; symbol?: string }>;
-  return raw
-    .filter((r) => r.companyName && r.symbol)
-    .map((r) => ({ ticker: r.symbol!, name: r.companyName!, exchange: "NSE" }))
-    .slice(0, 8);
-}
-
 router.get("/search", async (req, res) => {
   // Screener lists plain tickers: "INFY.NS" finds nothing, "INFY" does.
   const q = String(req.query.q ?? "").trim().replace(/\.(NS|BO)$/i, "");
   if (!q || q.length < 2) return res.json([]);
 
-  // Try Screener first, fall back to NSE
   try {
-    const results = await searchScreener(q);
-    if (results.length > 0) return res.json(results);
+    return res.json(await searchScreener(q));
   } catch (err) {
-    logger.warn({ err }, "Screener search failed, trying NSE fallback");
-  }
-
-  try {
-    const results = await searchNSE(q);
-    return res.json(results);
-  } catch (err) {
-    logger.error({ err }, "All company search sources failed — returning empty");
-    return res.json([]);
+    // An empty list would read as "no such company".
+    logger.error({ err }, "Company search failed");
+    return res.status(503).json({ error: "Company search is unavailable right now. Try again in a moment.", code: "company_lookup_failed" });
   }
 });
 
@@ -124,10 +109,10 @@ router.get("/data", async (req, res) => {
 
   try {
     const pageUrl = `${BASE}/company/${slug}/consolidated/`;
-    const resp = await fetch(pageUrl, { headers: HEADERS });
+    const resp = await screenerFetch(pageUrl);
     if (!resp.ok) {
       const altUrl = `${BASE}/company/${slug}/`;
-      const alt = await fetch(altUrl, { headers: HEADERS });
+      const alt = await screenerFetch(altUrl);
       if (!alt.ok) throw new Error(`Screener returned ${resp.status}`);
       const html = await alt.text();
       return res.json(await parseScreenerPage(html, ticker, altUrl));
@@ -136,13 +121,13 @@ router.get("/data", async (req, res) => {
     if (!data.financialHistory.length || data.financialHistory[0].year.includes("(S)")) {
       // No consolidated accounts: the page is empty, or repeats the standalone years as "(S)".
       const altUrl = `${BASE}/company/${slug}/`;
-      const alt = await fetch(altUrl, { headers: HEADERS });
+      const alt = await screenerFetch(altUrl);
       if (alt.ok) return res.json(await parseScreenerPage(await alt.text(), ticker, altUrl));
     }
     return res.json(data);
   } catch (err) {
     logger.error({ err, ticker }, "Company data fetch failed");
-    return res.status(502).json({ error: "Failed to fetch company data" });
+    return res.status(502).json({ error: "Failed to fetch company data", code: "company_lookup_failed" });
   }
 });
 
