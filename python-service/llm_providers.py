@@ -40,7 +40,7 @@ def gemini_text(prompt: str, timeout_ms: int, label: str = "Gemini") -> str:
     if not api_key:
         return ""
     from google import genai
-    for model in GEMINI_MODELS:
+    for model in gemini_order():
         try:
             client = genai.Client(api_key=api_key, http_options=genai.types.HttpOptions(timeout=timeout_ms))
             text = (client.models.generate_content(model=model, contents=prompt).text or "").strip()
@@ -48,7 +48,23 @@ def gemini_text(prompt: str, timeout_ms: int, label: str = "Gemini") -> str:
                 return text
         except Exception as e:
             logger.error(f"[{label}] Gemini error ({model}): {e}")
+            gemini_failed(model, e)
     return ""
+
+
+def gemini_order() -> List[str]:
+    """Models worth trying now: those that just failed sit out, unless all have."""
+    return [m for m in GEMINI_MODELS if not _is_benched(f"gemini:{m}")] or list(GEMINI_MODELS)
+
+
+def gemini_failed(model: str, e: Exception) -> None:
+    """An overloaded model was retried by every batch of a memo, up to 45 s each time."""
+    msg = str(e)
+    if re.search(r"DEADLINE|504|timed? ?out", msg, re.I):
+        _bench(f"gemini:{model}", STALL_BENCH_SECONDS)
+    elif re.search(r"429|50[023]|UNAVAILABLE|EXHAUSTED|NOT_FOUND|404", msg):
+        _bench(f"gemini:{model}")
+
 
 SYSTEM = ("You are a senior credit risk analyst at an Indian commercial bank. Write formal, concise, "
           "banker-grade text. Use ONLY the data provided. Do NOT fabricate figures. When asked for JSON, "

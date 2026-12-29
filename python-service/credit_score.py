@@ -94,6 +94,45 @@ def compute_scorecard(financials: Dict, ratios: Dict) -> Dict[str, Any]:
     }
 
 
+_GRADES = [g for _c, g, _b in _GRADE_BANDS]
+_BAND_OF = {g: b for _c, g, b in _GRADE_BANDS}
+
+
+def apply_caps(sc: Dict[str, Any], cm: Dict[str, Any], flags: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Limit the grade where a weighted average hides a weakness.
+
+    The scorecard averages six latest-year ratios, so Krsnaa scored CG-1 with 140
+    debtor days and four years of negative free cash flow. A cap never improves a
+    grade, and each one applied is listed under the scorecard."""
+    if not sc.get("rated"):
+        return sc
+    act = cm.get("actuals") or []
+    last = act[-1] if act else {}
+    caps: List[tuple] = []
+    high = [f["title"] for f in flags if f.get("severity") == "high"]
+    if len(high) >= 2:
+        caps.append(("CG-5", f"{len(high)} high-severity risk flags ({', '.join(high)})"))
+    elif high:
+        caps.append(("CG-3", f"high-severity risk flag ({high[0]})"))
+    proj = [r["dscr"] for r in (cm.get("projections") or {}).get("rows") or [] if r.get("dscr") is not None]
+    if proj and min(proj) < 1.0:
+        caps.append(("CG-6", f"projected DSCR falls to {min(proj):.2f}x"))
+    elif proj and min(proj) < 1.25:
+        caps.append(("CG-4", f"projected DSCR falls to {min(proj):.2f}x"))
+    fcf = [a.get("fcf") for a in act[-3:]]
+    if len(fcf) == 3 and all(v is not None and v < 0 for v in fcf):
+        caps.append(("CG-2", "free cash flow negative in each of the last 3 years"))
+    nw = last.get("net_worth")
+    if nw is not None and nw <= 0:
+        caps.append(("CG-8", "negative net worth" if nw < 0 else "nil net worth"))
+    binding = [(g, why) for g, why in caps if _GRADES.index(g) > _GRADES.index(sc["grade"])]
+    if not binding:
+        return sc
+    grade = max((g for g, _w in binding), key=_GRADES.index)
+    return {**sc, "grade": grade, "band": _BAND_OF[grade], "uncapped_grade": sc["grade"],
+            "caps": [f"No better than {g}: {why}" for g, why in binding]}
+
+
 def format_scorecard_md(sc: Dict[str, Any]) -> str:
     """Render the scorecard as a markdown block for the CAM."""
     if not sc:
@@ -112,5 +151,8 @@ def format_scorecard_md(sc: Dict[str, Any]) -> str:
         val = "N/A" if f["value"] is None else f["value"]
         pts = "—" if f["points"] is None else f["points"]
         lines.append(f"| {f['label']} | {val} | {f['weight_pct']}% | {pts} |")
+    if sc.get("caps"):
+        lines += ["", f"The score alone gives {sc['uncapped_grade']}. Limits applied:", ""]
+        lines += [f"- {c}" for c in sc["caps"]]
     lines += ["", f"_{sc['note']}_", ""]
     return "\n".join(lines)

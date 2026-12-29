@@ -84,6 +84,12 @@ function fmt(v: number | undefined | null, unit = "₹ Cr") {
   return `${v.toLocaleString("en-IN")} ${unit}`;
 }
 
+/** The server's own explanation, when it sent one. */
+function apiError(e: unknown): string {
+  const data = e && typeof e === "object" && "data" in e ? (e as { data?: { error?: string } }).data : undefined;
+  return data?.error || "Open the case and try again in a minute.";
+}
+
 function pct(v: number | undefined | null) {
   if (v == null) return "—";
   return `${v > 0 ? "+" : ""}${v}%`;
@@ -141,6 +147,8 @@ export default function NewCase() {
   const [isFetchingData, setIsFetchingData] = useState(false);
   const [selectedCompany, setSelectedCompany] = useState<CompanyPublicData | null>(null);
   const searchRef = useRef<HTMLDivElement>(null);
+  // The name just picked: filling it in must not search again and reopen the list.
+  const pickedName = useRef("");
 
   useEffect(() => {
     const t = setTimeout(() => setDebouncedQuery(searchQuery), 350);
@@ -148,19 +156,22 @@ export default function NewCase() {
   }, [searchQuery]);
 
   useEffect(() => {
-    if (!debouncedQuery || debouncedQuery.length < 2) {
+    if (!debouncedQuery || debouncedQuery.length < 2 || debouncedQuery === pickedName.current) {
       setSuggestions([]);
       setIsSuggestionsOpen(false);
       return;
     }
+    let stale = false;
     setIsSearching(true);
     searchCompanies({ q: debouncedQuery })
       .then((data) => {
+        if (stale) return;
         setSuggestions(data ?? []);
         setIsSuggestionsOpen(true);
       })
-      .catch(() => setSuggestions([]))
-      .finally(() => setIsSearching(false));
+      .catch(() => { if (!stale) setSuggestions([]); })
+      .finally(() => { if (!stale) setIsSearching(false); });
+    return () => { stale = true; setIsSearching(false); };
   }, [debouncedQuery]);
 
   useEffect(() => {
@@ -175,6 +186,7 @@ export default function NewCase() {
 
   async function handleSelectCompany(suggestion: CompanySuggestion) {
     setIsSuggestionsOpen(false);
+    pickedName.current = suggestion.name;
     setSearchQuery(suggestion.name);
     setIsFetchingData(true);
     setSelectedCompany(null);
@@ -251,40 +263,35 @@ export default function NewCase() {
         return;
       }
 
-      // Run research first (fetches Screener financials + news) — gives memo real data
+      // The accounts come first: the draft is only as good as what is in the Data room.
+      // The picked ticker used to be dropped here and the filings fetched after drafting,
+      // so the engine guessed the company from its name.
+      // Research needs only the name, so it runs alongside; it is the slower of the two.
+      let problem = "";
+      setSetupStep(ticker ? "Fetching accounts and researching the company…" : "Researching the company…");
+      await Promise.all([
+        ticker && fetchAnnualReports
+          .mutateAsync({ caseId: newCase.id, symbol: ticker, companyName: values.borrowerName })
+          .catch((e) => { problem = apiError(e); }),
+        // Non-fatal: the draft says research is not available.
+        runResearch.mutateAsync({ caseId: newCase.id, skipFinancials: !!ticker }).catch(() => undefined),
+      ]);
+
       try {
-        setSetupStep("Fetching public data & research…");
-        await runResearch.mutateAsync({ caseId: newCase.id });
-      } catch {
-        // Non-fatal — continue without research data
+        setSetupStep("Generating AI draft…");
+        await generateMemo.mutateAsync({ id: newCase.id });
+        toast({ title: "Case ready", description: "The memorandum is drafted. Review each section before submitting." });
+      } catch (e) {
+        // The case exists: open it, where the missing step can be done, instead of
+        // reporting that it could not be created.
+        toast({ title: "Case created, but not drafted yet", description: problem || apiError(e), variant: "destructive" });
       }
-
-      setSetupStep("Generating AI draft…");
-      await generateMemo.mutateAsync({ id: newCase.id });
-
-      // Annual reports are heavy (~2-5 min); fetch in the background AFTER the
-      // engine is warm and the memo is drafted, so they don't compete with the
-      // generation during a cold start.
-      if (ticker) {
-        fetchAnnualReports.mutateAsync({
-          caseId: newCase.id,
-          symbol: ticker,
-          companyName: values.borrowerName,
-        }).catch(() => {});
-      }
-
-      toast({
-        title: "Case ready",
-        description: ticker
-          ? "AI memo drafted. Annual reports are being fetched in the background — refresh Data Room in a few minutes."
-          : "AI memo drafted from available data.",
-      });
 
       setLocation(`/cases/${newCase.id}`);
     } catch {
       toast({
         title: "Error",
-        description: "Failed to create case or initialize generation.",
+        description: "The case could not be created. Your entries are still here; try again.",
         variant: "destructive",
       });
       setIsGenerating(false);
@@ -303,7 +310,8 @@ export default function NewCase() {
         subtitle="Identify the borrower and the proposed facility. Financials and filings are fetched in the next step."
       />
       <PageBody width="max-w-4xl" className="space-y-6">
-      <Card>
+      {/* .panel clips its content, which hid the company suggestions below the card's edge. */}
+      <Card className="!overflow-visible">
         <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2 text-base">
             <PiGlobeLight className="h-4 w-4 text-primary" />
@@ -334,7 +342,7 @@ export default function NewCase() {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 onFocus={() => suggestions.length > 0 && setIsSuggestionsOpen(true)}
-                placeholder="Search company name or NSE/BSE ticker (e.g. Reliance, INFY.NS)..."
+                placeholder="Search company name or NSE/BSE ticker (e.g. Reliance, INFY)"
                 className="pl-9 pr-9 bg-background"
               />
             </div>
@@ -374,7 +382,7 @@ export default function NewCase() {
 
             {isSuggestionsOpen && debouncedQuery.length >= 2 && suggestions.length === 0 && !isSearching && (
               <div className="absolute z-50 top-full left-0 right-0 mt-1 bg-popover border rounded-lg shadow-md px-4 py-3 text-sm text-muted-foreground">
-                No listed companies found for &ldquo;{debouncedQuery}&rdquo;. Try with ticker like RELIANCE.NS or INFY.BO.
+                No listed companies found for &ldquo;{debouncedQuery}&rdquo;. Try the NSE ticker, such as RELIANCE or INFY.
               </div>
             )}
           </div>

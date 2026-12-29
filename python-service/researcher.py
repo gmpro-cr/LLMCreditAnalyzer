@@ -2,7 +2,7 @@
 Autoresearch agent — genuine Karpathy-style iterative loop.
 
 Pattern (from Karpathy's "Deep Research" concept):
-  1. Bootstrap: 3 broad initial queries about the company
+  1. Bootstrap: broad initial queries about the company
   2. LLM reflects on what it found, identifies knowledge gaps,
      and GENERATES the next targeted search queries
   3. Execute those queries, add findings to context
@@ -15,8 +15,11 @@ import os
 import re
 import socket
 import ipaddress
+import time
 import logging
 import httpx
+from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from urllib.parse import urlparse
 from typing import Dict, Any, List, Optional, Tuple
 
@@ -24,15 +27,15 @@ from guardrails import sanitize_web_content, wrap_untrusted, UNTRUSTED_CONTENT_N
 
 logger = logging.getLogger(__name__)
 
-MAX_ROUNDS          = 4      # default reflection rounds (adaptive: 3-5)
-MIN_ROUNDS          = 2      # always do at least this many
+MAX_ROUNDS          = 1      # follow-up rounds after the seed searches; a second cost ~20 s and AI quota the draft needs
+ROUND_DEADLINE_SECONDS = 45  # no new round after this; the RM is waiting
+WEB_CONTEXT_CHARS   = 30000  # was 5,000-8,000, which the background text alone filled
+WIKI_CONTEXT_CHARS  = 4000
 RESULTS_PER_QUERY   = 3      # DDG results per query
 QUERIES_PER_ROUND   = 3      # queries the LLM generates per round
 FULL_PAGES_PER_ROUND= 2      # pages to fetch per round
 PAGE_MAX_CHARS      = 2500
 SCORE_EARLY_STOP    = 85     # stop if avg completeness >= this %
-SCORE_EXTEND_THRESH = 50     # extend rounds if avg completeness < this %
-MAX_EXTENDED_ROUNDS = 5      # max rounds when extending
 SKIP_DOMAINS        = {"twitter.com", "x.com", "facebook.com", "instagram.com",
                        "youtube.com", "linkedin.com", "reddit.com"}
 
@@ -275,14 +278,16 @@ KNOWN FINANCIALS:
 {UNTRUSTED_CONTENT_NOTICE}
 
 RESEARCH GATHERED SO FAR (Round {round_num}):
-{context_so_far[:5000]}
+{context_so_far}
 
 ---
 Your job now:
 
+Today is {date.today():%d %B %Y}. Do not put search phrases in quotation marks.
+
 STEP 1 — Briefly summarise what you have learned (2-3 lines max).
 
-STEP 2 — List the 3 most critical gaps for a credit risk assessment that are still unanswered. Be specific (e.g. "promoter shareholding pledge %" or "whether ICRA rating was downgraded in 2024" or "main raw material cost exposure").
+STEP 2 — List the 3 most critical gaps for a credit risk assessment that are still unanswered. Be specific (e.g. "promoter shareholding pledge %" or "whether ICRA rating was downgraded in the last year" or "main raw material cost exposure").
 
 STEP 3 — Generate exactly 3 targeted web search queries to fill those gaps. Each query must be specific and different from queries already run. Write India-focused queries.
 
@@ -390,7 +395,8 @@ Industry: {industry} (India)
 {fin_sum}
 
 Write exactly these 7 sections. Be SPECIFIC — cite actual facts, names, figures, and dates.
-Do NOT fabricate figures. Mark anything from LLM Wiki (not web-confirmed) as "(from LLM knowledge — verify)".
+Do NOT fabricate figures. Say about a named person only what the web results say: never call anyone deceased
+("the late"), ill, arrested or convicted unless a web result states it. Mark anything from LLM Wiki (not web-confirmed) as "(from LLM knowledge — verify)".
 Write "Not found" if nothing relevant was discovered.
 Do NOT include any thinking tags or reasoning traces.
 
@@ -400,7 +406,7 @@ Do NOT include any thinking tags or reasoning traces.
 ## Promoters & Management
 (Promoter names, background, experience, governance quality. CRITICAL: report promoter holding %, any pledging of shares, SEBI actions, court cases, related party concerns)
 
-## Recent Developments (2023–2025)
+## Recent Developments ({date.today().year - 2}–{date.today().year})
 (Bullet list: order wins, capacity additions, acquisitions, leadership changes, debt restructuring, strategic partnerships, regulatory events)
 
 ## Industry Context & Outlook
@@ -426,7 +432,7 @@ Do NOT include any thinking tags or reasoning traces.
 
 ---
 ALL RESEARCH DATA (multi-round):
-{all_context[:8000]}"""
+{all_context}"""
 
     result = _llm_call(prompt)
     if result:
@@ -484,7 +490,7 @@ Promoter pledging. Material legal cases. Major contingent liabilities. Auditor c
 
 ## Recent Developments
 (Bullet points: major expansions, acquisitions, leadership changes, order wins, funding rounds,
-any negative events in 2022-2025 you are aware of.)
+any negative events in the last few years that you are aware of.)
 
 Be concise. Each section: 3-5 sentences or bullet points."""
 
@@ -505,147 +511,88 @@ def run_research(
     financials_snapshot: Dict[str, Any] = None,
 ) -> Dict[str, Any]:
     """
-    Karpathy-style autoresearch loop:
-      Round 0  — Bootstrap: 3 broad seed queries
-      Round 1+ — LLM reflects on findings, identifies gaps, generates targeted queries
-      Final    — LLM synthesizes all context into structured Research Brief
+    Seed searches (and the model's own background, at the same time), then up to
+    MAX_ROUNDS of "what is still missing?" searches while time allows, then a brief.
 
-    Returns: {brief, sources, queries_run}
+    Returns: {brief, sources, queries_run}. The brief is empty when the web returned
+    nothing: background knowledge alone must not be shown as research.
     """
-    if financials_snapshot is None:
-        financials_snapshot = {}
-
+    financials_snapshot = financials_snapshot or {}
+    started = time.monotonic()
     logger.info(f"[Research] Starting for: {company_name} | {industry}")
 
-    all_snippets:  List[str]  = []
-    sources:       List[dict] = []
-    queries_run:   List[str]  = []
-    fetched_urls:  set        = set()
+    web: List[str] = []
+    sources: List[dict] = []
+    queries_run: List[str] = []
+    seen_urls: set = set()
 
-    # ── helpers ────────────────────────────────────────────────────────────────
+    def search(queries: List[str]) -> None:
+        """Run the queries side by side, then read the first few new pages side by side."""
+        queries = [q for q in dict.fromkeys(_plain_query(q) for q in queries) if q and q not in queries_run]
+        queries_run.extend(queries)
+        fresh = []
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            for results in pool.map(_ddg_search, queries):
+                for r in results:
+                    if r["url"] in seen_urls:
+                        continue
+                    seen_urls.add(r["url"])
+                    fresh.append(r)
+                    sources.append({"title": r["title"], "url": r["url"]})
+                    web.append(wrap_untrusted(f"[{r['title']}]\n{sanitize_web_content(r['snippet'])}", r["url"]))
+            pages = fresh[:FULL_PAGES_PER_ROUND + 2]
+            for r, text in zip(pages, pool.map(_fetch_page, [r["url"] for r in pages])):
+                if len(text) > 300:
+                    web.append(wrap_untrusted(f"FULL PAGE [{r['title']}]:\n{text}", r["url"]))
 
-    def _run_queries(queries: List[str]) -> List[dict]:
-        """Execute queries, accumulate snippets + sources. Returns new sources."""
-        new_sources = []
-        for q in queries:
-            queries_run.append(q)
-            logger.info(f"[Research] Query: {q}")
-            results = _ddg_search(q)
-            for r in results:
-                src = {"title": r["title"], "url": r["url"]}
-                sources.append(src)
-                new_sources.append(src)
-                snippet = f"[{r['title']}]\n{sanitize_web_content(r['snippet'])}"
-                all_snippets.append(wrap_untrusted(snippet, r["url"]))
-        return new_sources
+    this, last = date.today().year, date.today().year - 1
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        wiki_job = pool.submit(llm_wiki_lookup, company_name, industry)
+        search([
+            f"{company_name} latest news {this}",
+            f"{company_name} credit rating ICRA CRISIL CARE India Ratings {last} {this}",
+            f"{company_name} litigation penalty SEBI default regulatory action {this}",
+            f"{company_name} promoters management change shareholding pledge {this}",
+        ])
+        wiki = wiki_job.result()
 
-    def _fetch_pages(src_list: List[dict], max_pages: int = FULL_PAGES_PER_ROUND) -> None:
-        """Fetch full page text for up to max_pages new URLs."""
-        fetched = 0
-        for src in src_list:
-            if fetched >= max_pages:
-                break
-            url = src.get("url", "")
-            if not url or url in fetched_urls:
-                continue
-            text = _fetch_page(url)  # already sanitized inside _fetch_page
-            if len(text) > 300:
-                fetched_urls.add(url)
-                all_snippets.append(wrap_untrusted(f"FULL PAGE [{src['title']}]:\n{text}", url))
-                fetched += 1
-
-    def _context_so_far() -> str:
-        return "\n\n---\n\n".join(all_snippets)
-
-    # ── LLM Wiki: seed with parametric knowledge BEFORE any web search ────────
-    # The LLM already knows well-known Indian listed companies from training data.
-    # This gives rich base context instantly; the DDG loop fills in recent/specific facts.
-    logger.info(f"[Research] LLM Wiki lookup for {company_name}")
-    wiki_profile = llm_wiki_lookup(company_name, industry)
-    if wiki_profile:
-        all_snippets.insert(0, f"[LLM WIKI — PARAMETRIC KNOWLEDGE]\n{wiki_profile}")
-        logger.info(f"[Research] LLM Wiki seeded {len(wiki_profile)} chars into context")
-
-    # ── Round 0: Bootstrap DDG search ─────────────────────────────────────────
-    # Focus the seed queries on gaps the LLM Wiki won't have: recent news + live data
-    seed_queries = [
-        f"{company_name} latest news 2024 2025 revenue profit results India",
-        f"{company_name} promoters management credit rating ICRA CRISIL 2024 2025",
-        f"{company_name} annual report FY2025 FY2024 financial results India",
-    ]
-    new_sources = _run_queries(seed_queries)
-    _fetch_pages(new_sources, max_pages=2)
-
-    if not all_snippets:
-        logger.warning(f"[Research] No results for {company_name}")
+    if not web:
+        logger.warning(f"[Research] No web results for {company_name}")
         return {"brief": "", "sources": [], "queries_run": queries_run}
 
-    # ── Rounds 1…N: Karpathy-style LLM-driven iterative deepening ──────────────
+    def context() -> str:
+        """Web findings first; the model's own background is trimmed and comes last."""
+        text = "\n\n---\n\n".join(web)[:WEB_CONTEXT_CHARS]
+        return text + (f"\n\n---\n\n[LLM WIKI — PARAMETRIC KNOWLEDGE]\n{wiki[:WIKI_CONTEXT_CHARS]}" if wiki else "")
+
     fin_sum = _fin_summary(financials_snapshot)
     round_summaries: List[str] = []
-    all_scores: List[Dict[str, int]] = []
-    effective_max_rounds = MAX_ROUNDS
-
-    for round_num in range(1, MAX_EXTENDED_ROUNDS + 1):
-        if round_num > effective_max_rounds:
+    scores: Dict[str, int] = {}
+    for round_num in range(1, MAX_ROUNDS + 1):
+        if time.monotonic() - started > ROUND_DEADLINE_SECONDS:
+            logger.info("[Research] Time budget reached; writing the brief")
             break
-
-        logger.info(f"[Research] Reflection round {round_num}/{effective_max_rounds}")
-
         summary, next_queries, scores = _reflect(
-            context_so_far=_context_so_far(),
-            company_name=company_name,
-            industry=industry,
-            fin_summary=fin_sum,
-            round_num=round_num,
-        )
-
+            context_so_far=context(), company_name=company_name, industry=industry, fin_summary=fin_sum, round_num=round_num)
         if summary:
             round_summaries.append(f"Round {round_num}: {summary}")
-
-        if scores:
-            all_scores.append(scores)
-            avg_score = round(sum(scores.values()) / len(scores)) if scores else 0
-
-            # Karpathy-style adaptive: evaluate and keep/extend
-            if avg_score >= SCORE_EARLY_STOP and round_num >= MIN_ROUNDS:
-                logger.info(
-                    f"[Research] Self-score {avg_score}% >= {SCORE_EARLY_STOP}% — "
-                    f"stopping early (sufficient research quality)"
-                )
-                break
-
-            if avg_score < SCORE_EXTEND_THRESH and round_num == MAX_ROUNDS:
-                effective_max_rounds = MAX_EXTENDED_ROUNDS
-                logger.info(
-                    f"[Research] Self-score {avg_score}% < {SCORE_EXTEND_THRESH}% — "
-                    f"extending to {MAX_EXTENDED_ROUNDS} rounds"
-                )
-
-        if not next_queries:
-            logger.info(f"[Research] LLM produced no new queries — stopping early")
+        if not next_queries or (scores and sum(scores.values()) / len(scores) >= SCORE_EARLY_STOP):
             break
+        search(next_queries)
 
-        new_sources = _run_queries(next_queries)
-        _fetch_pages(new_sources, max_pages=FULL_PAGES_PER_ROUND)
-
-    # ── Final synthesis ────────────────────────────────────────────────────────
-    logger.info(f"[Research] Synthesizing — {len(all_snippets)} snippets, {len(sources)} sources")
-    brief = _synthesize(_context_so_far(), company_name, industry, financials_snapshot)
-
-    logger.info(f"[Research] Done — brief {len(brief)} chars, {len(sources)} sources, {len(queries_run)} queries")
-
-    # Compute final research completeness score
-    final_score = 0
-    if all_scores:
-        last_scores = all_scores[-1]
-        final_score = round(sum(last_scores.values()) / len(last_scores)) if last_scores else 0
-
+    brief = _synthesize(context(), company_name, industry, financials_snapshot)
+    logger.info(f"[Research] Done in {time.monotonic() - started:.0f}s — brief {len(brief)} chars, "
+                f"{len(sources)} sources, {len(queries_run)} queries")
     return {
-        "brief":        brief,
-        "sources":      sources[:20],
-        "queries_run":  queries_run,
+        "brief": brief,
+        "sources": sources[:20],
+        "queries_run": queries_run,
         "round_summaries": round_summaries,
-        "research_completeness_score": final_score,
-        "dimension_scores": all_scores[-1] if all_scores else {},
+        "research_completeness_score": round(sum(scores.values()) / len(scores)) if scores else 0,
+        "dimension_scores": scores,
     }
+
+
+def _plain_query(q: str) -> str:
+    """Quoted phrases made the engine look for an exact match and return nothing."""
+    return re.sub(r"\s+", " ", re.sub(r"[\"“”`*]", " ", q)).strip()

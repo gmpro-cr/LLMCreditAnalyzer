@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { useLocation } from "wouter";
 import {
   animate,
   motion,
@@ -562,7 +561,6 @@ function Timeline() {
 /* ───────────────────────────── page ───────────────────────────── */
 
 export default function Landing() {
-  const [, setLocation] = useLocation();
   const { toast } = useToast();
   const [loading, setLoading] = useState(false);
   const [scrolled, setScrolled] = useState(false);
@@ -579,7 +577,6 @@ export default function Landing() {
     setLoading(true);
     signInDemo("demo@creditguard.ai");
     toast({ title: "You're in the demo workspace", description: "Cases here use public company data only." });
-    setLocation("/");
   };
 
   const heroStagger: Variants = { hidden: {}, show: { transition: { staggerChildren: 0.09, delayChildren: 0.05 } } };

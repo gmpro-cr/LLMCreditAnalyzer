@@ -19,16 +19,22 @@ export function formatCurrency(amount: number): string {
   return new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0 }).format(amount);
 }
 
+/** The audit trail stores UTC without a zone ("2026-10-12T03:35:00"), which browsers
+ *  read as local time: the same event showed 09:05 in one place and 14:35 in another. */
+export function parseTimestamp(s: string): Date {
+  return new Date(/T\d{2}:\d{2}/.test(s) && !/(Z|[+-]\d{2}:?\d{2})$/i.test(s) ? `${s}Z` : s);
+}
+
 /** "12 Oct 2026" — Indian banking convention, never ISO. */
 export function formatDate(dateString: string): string {
-  return new Intl.DateTimeFormat("en-IN", { year: "numeric", month: "short", day: "numeric" }).format(new Date(dateString));
+  return new Intl.DateTimeFormat("en-IN", { year: "numeric", month: "short", day: "numeric" }).format(parseTimestamp(dateString));
 }
 
 /** "12 Oct 2026, 09:12" */
 export function formatDateTime(dateString: string): string {
   return new Intl.DateTimeFormat("en-IN", {
     year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false,
-  }).format(new Date(dateString));
+  }).format(parseTimestamp(dateString));
 }
 
 export function caseRef(id: number, createdAt?: string): string {

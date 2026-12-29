@@ -80,6 +80,9 @@ router.post("/:id/data-room/fetch-reports", async (req, res) => {
     return res.status(502).json({ error: `Python service unreachable: ${(e as Error).message}` });
   }
 
+  if (pyRes.status === 503) {
+    return res.status(503).json({ error: "Screener is limiting requests right now. Try again in a minute.", code: "source_busy" });
+  }
   if (!pyRes.ok) {
     const err = await pyRes.text();
     return res.status(502).json({ error: `Financial data fetch failed: ${err}` });
@@ -266,12 +269,17 @@ router.post("/:id/data-room/run-research", async (req, res) => {
     return res.status(503).json({ error: "AI engine is starting up. Please try again in a minute.", code: "upstream_unavailable" });
   }
 
+  // Statements already in the case, or being fetched right now by fetch-reports, need not be scraped again.
+  const before = await getCaseExtractedData(id);
+  const hasFinancials = Array.isArray(
+    ((before?.financials as Record<string, unknown> | null)?.profit_loss as Record<string, unknown> | undefined)?.years);
+
   let pyRes: Response;
   try {
     pyRes = await fetch(`${PYTHON_URL()}/research`, {
       method: "POST",
       headers: internalHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ company_name: c.borrower_name, sector: c.sector }),
+      body: JSON.stringify({ company_name: c.borrower_name, sector: c.sector, fetch_financials: !hasFinancials && req.body?.skipFinancials !== true }),
       signal: AbortSignal.timeout(300_000),
     });
   } catch (e: unknown) {

@@ -289,7 +289,7 @@ def _ollama_call(prompt: str) -> str:
 
 
 
-from llm_providers import GEMINI_MODELS  # tried in order
+from llm_providers import gemini_failed, gemini_order
 
 
 def _gemini_call(prompt: str) -> str:
@@ -312,7 +312,7 @@ def _gemini_call(prompt: str) -> str:
         retry_options=types.HttpRetryOptions(
             attempts=2, initial_delay=2.0, max_delay=6.0, http_status_codes=[429, 500, 502, 503, 504]),
     )
-    for model in GEMINI_MODELS:
+    for model in gemini_order():
         try:
             client = genai.Client(api_key=api_key, http_options=http_options)
             response = client.models.generate_content(model=model, contents=prompt)
@@ -321,6 +321,7 @@ def _gemini_call(prompt: str) -> str:
                 return text
         except Exception as e:
             logger.error(f"Gemini call error ({model}): {e}")
+            gemini_failed(model, e)
     return ""
 
 

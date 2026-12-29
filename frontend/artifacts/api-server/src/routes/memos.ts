@@ -69,7 +69,16 @@ router.post("/:id/generate", async (req, res) => {
   };
 
   // Load any collected data from the Data Room
-  const extracted = await getCaseExtractedData(id).catch(() => null);
+  // A read failure must stop here: carrying on would draft without the RM's inputs or
+  // the annual report, or tell the RM that financials they loaded do not exist.
+  let extracted: Awaited<ReturnType<typeof getCaseExtractedData>>;
+  let docs: Record<string, unknown>[];
+  try {
+    [extracted, docs] = await Promise.all([getCaseExtractedData(id), listCaseDocuments(id)]);
+  } catch (e) {
+    console.error("[generate] could not read the Data Room:", e);
+    return fail(503, { error: "Could not read this case's Data room. Please try again in a minute." });
+  }
 
   // If financials has multi-year arrays (from BSE/Screener fetch), use directly.
   // Otherwise fall back to base case info.
@@ -106,7 +115,6 @@ router.post("/:id/generate", async (req, res) => {
 
   // Detailed-CAM inputs: the analysed annual report (on its Data Room document),
   // the RM's inputs (their own document row) and the group structure (organogram).
-  const docs = await listCaseDocuments(id).catch(() => [] as Record<string, unknown>[]);
   const arDoc = docs
     .filter((d) => d.doc_type === "annual_report" && (d.extracted_data as Record<string, unknown> | null)?.topics)
     .sort((a, b) => String(b.fiscal_year ?? "").localeCompare(String(a.fiscal_year ?? "")))[0];
@@ -306,15 +314,21 @@ router.get("/:id/export-pdf", async (req, res) => {
 
   // No `.catch(() => [])` here: listSections never signals absence via an
   // error, so a failure is always real and must not export an empty memo.
-  const sections = await listSections(id);
+  const [sections, docs] = await Promise.all([listSections(id), listCaseDocuments(id)]);
   const pythonUrl = PYTHON_URL();
+  const reviewed = sections.filter((s) => s.is_reviewed).length;
+  const STATUS: Record<string, string> = { draft: "Draft", in_review: "In credit review", approved: "Approved", rejected: "Returned to RM" };
+  const status = `${STATUS[c.status] ?? "Draft"} — ${reviewed} of ${sections.length} sections reviewed by the RM`;
+  const camMeta = docs.find((d: Record<string, unknown>) => d.doc_type === "cam_meta")?.extracted_data as
+    { entity?: { listed_name?: string | null; status?: string } } | null | undefined;
+  const entity = camMeta?.entity?.listed_name
+    ? `${camMeta.entity.listed_name}${camMeta.entity.status === "mismatch" ? " — NOT THE BORROWER" : ""}` : "";
 
   // Assemble memo_content from all sections with content
   const SECTION_ORDER = MEMO_SECTIONS.map((x) => x.key);
   const sectionMap = Object.fromEntries(sections.map((s) => [s.section_key, s]));
 
   const memoContent = [
-    `# Credit Appraisal Memorandum\n## ${c.borrower_name}\n`,
     `**Facility:** ${c.facility_type.replace(/_/g, " ").replace(/\b\w/g, (ch: string) => ch.toUpperCase())} | **Amount:** ₹${(Number(c.facility_amount) / 1e7).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cr | **Sector:** ${c.sector} | **RM:** ${c.rm_name}\n\n---\n`,
     ...SECTION_ORDER.map((key) => {
       const s = sectionMap[key];
@@ -336,9 +350,12 @@ router.get("/:id/export-pdf", async (req, res) => {
           _meta_sector: c.sector || "—",
           _meta_facility: `${c.facility_type.replace(/_/g, " ").replace(/\b\w/g, (ch: string) => ch.toUpperCase())} — ₹${(Number(c.facility_amount) / 1e7).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Cr`,
           _meta_rm: c.rm_name || "—",
+          _meta_status: status,
+          _meta_entity: entity,
         },
       }),
-      signal: AbortSignal.timeout(60_000),
+      // A sleeping engine takes ~50 s to wake; 60 s left almost nothing for the PDF.
+      signal: AbortSignal.timeout(120_000),
     });
 
     if (!pyRes.ok) {

@@ -34,6 +34,7 @@ import { OutageState } from "@/components/outage-state";
 import { isDataUnavailable } from "@/lib/query-state";
 import { formatCr, formatDateTime, caseRef, facilityLabel } from "@/lib/format";
 import { useToast } from "@/hooks/use-toast";
+import { AssessmentPanel, SourceNote, SubmitDialog, useExportPdf } from "./assessment";
 import { Textarea } from "@/components/ui/textarea";
 import { MarkdownView } from "@/components/markdown-view";
 
@@ -228,11 +229,23 @@ function FiguresStrip({ s }: { s: CamSummary }) {
   return (
     <div className="mb-4 grid grid-cols-2 panel sm:grid-cols-3 xl:grid-cols-6">
       <Figure label={`Revenue ${s.year ?? ""}`} value={fcr(m.sales)} note={growth != null ? `${growth >= 0 ? "+" : ""}${growth.toFixed(1)}% YoY` : undefined} tone={growth != null ? (growth >= 0 ? "ok" : "risk") : undefined} />
+      {s.fi ? (
+        <>
+          <Figure label="Return on assets" value={fp(s.fi.roa)} note={`Return on equity ${fp(s.fi.roe)}`} />
+          <Figure label="Net worth" value={fcr(m.net_worth)} />
+          {s.fi.kind === "insurer"
+            ? <Figure label="Solvency ratio" value="—" note="From the RM" />
+            : <Figure label="Funds / net worth" value={fx(s.fi.gearing)} note={s.fi.nnpa != null ? `Net NPA ${s.fi.nnpa.toFixed(2)}%` : "Borrowings and deposits"} />}
+        </>
+      ) : (
+        <>
       <Figure label="EBITDA margin" value={fp(m.ebitda_margin)} note={s.ebitda_margin_avg3 != null ? `3-yr avg ${s.ebitda_margin_avg3.toFixed(1)}%` : undefined} />
       <Figure label="Total debt / EBITDA" value={fx(m.debt_ebitda)} note="Covenant ≤ 3.50x" tone={m.debt_ebitda != null && m.debt_ebitda > 3.5 ? "risk" : undefined} />
       <Figure label="DSCR (pro forma)" value={fx(m.dscr)} note="Benchmark ≥ 1.25x" tone={m.dscr != null && m.dscr < 1.25 ? "risk" : undefined} />
+        </>
+      )}
       <Figure label="External rating" value={lt || "—"} note={agencies.length ? agencies.join(", ") : "Not available"} />
-      <Figure label="Internal grade" value={s.grade ?? "—"} note={s.grade_score != null ? `Model ${s.grade_score} / 100` : undefined} />
+      <Figure label="Internal grade" value={s.grade ?? "—"} note={s.grade_score != null ? `Score ${s.grade_score} / 100${s.grade_caps?.length ? ", limited by risk rules" : ""}` : s.fi ? "Not graded: lender or insurer" : undefined} tone={s.grade_caps?.length ? "warn" : undefined} />
     </div>
   );
 }
@@ -426,7 +439,13 @@ export default function CaseDetail() {
   const summary = workspace?.summary ?? null;
   const hasContent = !!sections?.some((s) => s.content?.trim());
   const missingFinancials = dataRoom !== undefined && !hasFinancialData(dataRoom);
-  const symbol = (dataRoom?.extractedData?.financials as { company_info?: { symbol?: string } } | undefined)?.company_info?.symbol || "";
+  // The ticker of the page the accounts came from. company_info.symbol held whatever was
+  // typed, so an unlisted borrower was shown as "NSE: KALA PRIVATE LIMITED".
+  const deepUrl = (dataRoom?.extractedData?.financials as { deep?: { url?: string } } | undefined)?.deep?.url;
+  const symbol = summary?.entity?.ticker ?? deepUrl?.match(/\/company\/([^/]+)\//)?.[1] ?? "";
+  const mismatch = summary?.entity?.status === "mismatch";
+  const { exporting, exportPdf } = useExportPdf(id);
+  const [confirmSubmit, setConfirmSubmit] = useState(false);
 
   const openRoom = (panel: DataRoomPanel) => { setRoomPanel(panel); setTab("dataroom"); window.scrollTo({ top: 0, behavior: "smooth" }); };
 
@@ -612,7 +631,7 @@ export default function CaseDetail() {
             <div className="min-w-0 flex-[1_1_520px]">
               <h1 className="text-[30px] leading-[1.15] text-foreground sm:text-[36px]">{caseData.borrowerName}</h1>
               <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
-                {symbol && <span>NSE: {symbol}</span>}
+                {symbol && <span className={mismatch ? "font-medium text-risk" : undefined}>{mismatch ? "Accounts of" : "Listed as"} {symbol}</span>}
                 <span>{caseData.sector}</span>
                 <span>Proposed: <strong className="font-semibold text-foreground">{facilityLabel(caseData.facilityType)} {formatCr(caseData.facilityAmount)}</strong></span>
                 <span>RM: {caseData.rmName}</span>
@@ -626,12 +645,12 @@ export default function CaseDetail() {
               <Button variant="outline" size="sm" onClick={handleGenerate} disabled={generating || agentActive}>
                 {generating ? <><PiSpinnerLight className="mr-2 h-4 w-4 animate-spin" />Drafting…</> : missingFinancials ? "Add financials first" : hasContent ? "Regenerate draft" : "Generate draft"}
               </Button>
-              <Button variant="outline" size="sm" asChild>
-                <a href={`${import.meta.env.VITE_API_URL || ""}/api/cases/${id}/export-pdf`} download={`CAM_${caseData.borrowerName}.pdf`}>Export PDF</a>
+              <Button variant="outline" size="sm" onClick={() => exportPdf(caseData.borrowerName)} disabled={exporting || !hasContent}>
+                {exporting ? <><PiSpinnerLight className="mr-2 h-4 w-4 animate-spin" />Preparing PDF…</> : "Export PDF"}
               </Button>
               {status === "draft" && (
-                <Button size="sm" onClick={() => setStatus("in_review", "Submitted for credit review")} disabled={!hasContent}
-                  title={openItems.length ? `${openItems.length} pre-sanction items are still open` : undefined}>
+                <Button size="sm" disabled={!hasContent}
+                  onClick={() => (reviewed < ordered.length || openItems.length || mismatch ? setConfirmSubmit(true) : setStatus("in_review", "Submitted for credit review"))}>
                   Submit for credit review
                 </Button>
               )}
@@ -691,6 +710,18 @@ export default function CaseDetail() {
           </aside>
 
           <div className="min-w-0 flex-[999_1_560px]">
+            {hasContent && (
+              <label className="sticky top-16 z-10 mb-4 flex items-center gap-3 rounded border border-border bg-card px-3 py-2 text-[13px] lg:hidden">
+                <span className="shrink-0 text-muted-foreground">Go to</span>
+                <select className="min-h-9 min-w-0 flex-1 bg-transparent text-foreground" defaultValue=""
+                  onChange={(e) => { document.getElementById(`section-${e.target.value}`)?.scrollIntoView(); e.target.value = ""; }}>
+                  <option value="" disabled>Choose a section</option>
+                  {ordered.map((s, i) => <option key={s.sectionKey} value={s.sectionKey}>{i + 1}. {s.sectionTitle}</option>)}
+                </select>
+              </label>
+            )}
+            {summary && <AssessmentPanel summary={summary} sections={ordered} />}
+            {hasContent && summary && !summary.entity && symbol && <SourceNote ticker={symbol} url={deepUrl} borrower={caseData.borrowerName} />}
             {summary && <FiguresStrip s={summary} />}
             {missingFinancials && !hasContent && (
               <div className="mb-4 flex flex-wrap items-start gap-4 rounded border border-warn/25 bg-warn-bg p-5">
@@ -820,6 +851,14 @@ export default function CaseDetail() {
           </aside>
         </div>
       )}
+      <SubmitDialog
+        open={confirmSubmit}
+        onOpenChange={setConfirmSubmit}
+        unreviewed={ordered.length - reviewed}
+        openItems={openItems.length}
+        otherCompany={mismatch ? summary?.entity?.listed_name ?? undefined : undefined}
+        onConfirm={() => setStatus("in_review", "Submitted for credit review")}
+      />
     </div>
   );
 }

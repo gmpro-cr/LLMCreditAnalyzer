@@ -69,10 +69,12 @@ export const useFetchAnnualReports = () =>
 
 export const useRunResearch = () =>
   useMutation({
-    mutationFn: ({ caseId }: { caseId: number }) =>
+    /** `skipFinancials`: the accounts are being fetched by another call. */
+    mutationFn: ({ caseId, skipFinancials }: { caseId: number; skipFinancials?: boolean }) =>
       customFetch<{ ok: boolean; newItems: number; totalItems: number }>(`/api/cases/${caseId}/data-room/run-research`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ skipFinancials: !!skipFinancials }),
       }),
   });
 
@@ -221,6 +223,19 @@ export interface CamSummary {
   group_entities?: number;
   group_verified?: boolean;
   generated_at?: string;
+  /** The company whose accounts the memo was built from. Absent on drafts made before it was recorded. */
+  entity?: { listed_name: string | null; ticker: string | null; url: string | null; status: "match" | "partial" | "mismatch" | "unknown" | "unverified" };
+  /** Rule-based stance computed from the figures; never written by the model. */
+  decision?: { stance: "supportable" | "refer" | "not_supported" | "withheld"; headline: string; reasons: string[]; watch: string[]; open_items: number };
+  grade_caps?: string[];
+  /** Set when the borrower is a bank, finance company or insurer, which has no DSCR or EBITDA. */
+  fi?: { kind: "bank" | "nbfc" | "insurer"; label: string; roa: number | null; roe: number | null; gearing: number | null; nnpa: number | null } | null;
+  /** Commentary figures traced back to the source data. */
+  figure_check?: {
+    checked: number;
+    untraced: { section: string; figure: string; excerpt: string }[];
+    mismatched?: { ratio: string; stated: number; computed: number }[];
+  };
   /** Sections the last run could not draft (AI provider busy); cleared as they are redrafted. */
   failed_sections?: string[];
 }

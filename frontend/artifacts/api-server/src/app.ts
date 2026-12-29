@@ -46,7 +46,8 @@ app.use(
   }),
 );
 app.use(cors({ origin: corsOrigins }));
-app.use(express.json());
+// RM inputs may be up to 200,000 characters; the 100 kB default rejected them first.
+app.use(express.json({ limit: "1mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 app.use("/api", apiLimiter, router);

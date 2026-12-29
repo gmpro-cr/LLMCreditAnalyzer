@@ -5,6 +5,7 @@ FastAPI backend: PDF extraction, ratio computation, CAM memo generation, Word ex
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Request, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, Field
 import tempfile
 import os
@@ -19,7 +20,7 @@ from extractor import extract_financials_multi_pass, extract_excel_cma
 from ratios import calculate_ratios, evaluate_covenants
 from memo import generate_cam_memo, export_to_docx
 from researcher import run_research
-from public_data import fetch_all_public_data, fetch_stock_quote, fetch_screener_financials, fetch_bse_annual_reports_multi
+from public_data import SourceBusy, ensure_listed_name, fetch_all_public_data, fetch_stock_quote, fetch_screener_financials, fetch_bse_annual_reports_multi
 from cam_sections import generate_cam_sections, _llm
 from risk_flags import generate_risk_flags
 from bank_statement import analyze_bank_statement, export_to_excel
@@ -99,6 +100,9 @@ class ResearchRequest(BaseModel):
     company_name: str = Field(default="", max_length=200)
     industry: str = Field(default="", max_length=100)
     sector: str = Field(default="Manufacturing", max_length=100)
+    symbol: str = Field(default="", max_length=20)
+    # False when the case already holds statements, so research adds news only.
+    fetch_financials: bool = True
     financials_snapshot: dict = Field(default_factory=dict)
 
 
@@ -280,7 +284,8 @@ async def fetch_public_data(data: PublicDataRequest):
         raise HTTPException(400, "symbol or company_name is required")
 
     try:
-        pub = fetch_all_public_data(symbol, company_name, industry)
+        # Sync scraping (up to ~40 s): off the event loop, or /health stalls with it.
+        pub = await asyncio.to_thread(fetch_all_public_data, symbol, company_name, industry, process_ar)
 
         result = {
             "symbol":              pub["symbol"],
@@ -313,6 +318,8 @@ async def fetch_public_data(data: PublicDataRequest):
                     pass
 
         return result
+    except SourceBusy:
+        raise HTTPException(503, "Screener is limiting requests right now. Try again in a minute.")
     except Exception as e:
         logger.error(f"Public data fetch failed: {e}", exc_info=True)
         raise HTTPException(500, "Public data fetch failed. Please try again.")
@@ -670,7 +677,8 @@ async def research_company(data: ResearchRequest):
         # Also fetch Screener financials in parallel (best-effort)
         screener_fin: dict = {}
         try:
-            screener_fin = await asyncio.to_thread(fetch_screener_financials, company_name, company_name)
+            if data.fetch_financials:
+                screener_fin = await asyncio.to_thread(fetch_screener_financials, data.symbol, company_name)
         except Exception as se:
             logger.warning(f"[Research] Screener fetch failed: {se}")
 
@@ -733,7 +741,7 @@ async def export_docx_endpoint(data: ExportDocxRequest):
             tmp_path,
             media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             filename=f"CAM_{safe_name}.docx",
-            background=None,
+            background=BackgroundTask(os.unlink, tmp_path),  # sent, then removed
         )
     except Exception as e:
         if os.path.exists(tmp_path):
@@ -771,8 +779,8 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
         from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
 
         PAGE_W = A4[0] - 4 * cm   # usable width
-        NAVY   = colors.HexColor('#0D1B2A')
-        GOLD   = colors.HexColor('#C9A84C')
+        NAVY   = colors.HexColor('#13202F')   # the app's ink
+        GOLD   = colors.HexColor('#0B5671')   # the app's teal accent
         LGREY  = colors.HexColor('#F5F5F5')
         MGREY  = colors.HexColor('#CCCCCC')
 
@@ -788,9 +796,9 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
         s_cover_sub = ParagraphStyle('CoverSub', fontSize=11, leading=16,
             textColor=colors.HexColor('#555555'), spaceAfter=4, alignment=TA_LEFT)
         s_h1 = ParagraphStyle('H1', fontSize=14, leading=18, fontName='Helvetica-Bold',
-            textColor=NAVY, spaceBefore=18, spaceAfter=4, borderPad=0)
+            textColor=NAVY, spaceBefore=18, spaceAfter=4, borderPad=0, keepWithNext=1)
         s_h2 = ParagraphStyle('H2', fontSize=11, leading=15, fontName='Helvetica-Bold',
-            textColor=NAVY, spaceBefore=10, spaceAfter=4)
+            textColor=NAVY, spaceBefore=10, spaceAfter=4, keepWithNext=1)
         s_body = ParagraphStyle('Body', fontSize=9.5, leading=15,
             textColor=colors.black, spaceAfter=6, alignment=TA_LEFT)
         s_bullet = ParagraphStyle('Bullet', fontSize=9.5, leading=14,
@@ -942,7 +950,8 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
                     i += 1
                     continue
                 if stripped.startswith('## '):
-                    story.append(Paragraph(safe_xml(stripped[3:]), s_h2))
+                    story.append(Paragraph(safe_xml(stripped[3:]), s_h1))
+                    story.append(HRFlowable(width='100%', thickness=1, color=GOLD, spaceAfter=6))
                     i += 1
                     continue
 
@@ -1003,6 +1012,7 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
 
         # ── Cover page ────────────────────────────────────────────────────────
         story = []
+        status = sections.get("_meta_status") or "AI draft — pending RM review"
         story.append(Spacer(1, 1.5*cm))
         story.append(HRFlowable(width='100%', thickness=3, color=GOLD))
         story.append(Spacer(1, 0.4*cm))
@@ -1014,7 +1024,7 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
         import datetime
         today = datetime.date.today().strftime("%d %B %Y")
         story.append(Paragraph(f"Date: {today}  |  Prepared by: CreditGuard AI (RM Review Required)", s_cover_sub))
-        story.append(Paragraph("Status: AI-Assisted Draft — Confidential — Not for Distribution", s_cover_sub))
+        story.append(Paragraph(f"Status: {status} — Confidential", s_cover_sub))
         story.append(Spacer(1, 0.4*cm))
         story.append(HRFlowable(width='100%', thickness=1, color=NAVY))
         story.append(Spacer(1, 2*cm))
@@ -1026,7 +1036,8 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
             ["Facility", sections.get("_meta_facility", "—")],
             ["Date", today],
             ["RM", sections.get("_meta_rm", "—")],
-            ["Status", "AI Draft — Pending RM Review"],
+            ["Status", status],
+            *([["Source accounts", sections["_meta_entity"]]] if sections.get("_meta_entity") else []),
         ]
         cover_tbl = Table(cover_rows, colWidths=[PAGE_W*0.3, PAGE_W*0.7])
         cover_tbl.setStyle(TableStyle([
@@ -1076,14 +1087,42 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
             "Must be reviewed and approved by authorised credit officer before submission.",
             s_footer))
 
-        doc.build(story)
+        from reportlab.pdfgen import canvas as _canvas
+
+        class NumberedCanvas(_canvas.Canvas):
+            """Two passes, so each page can carry 'Page n of N'."""
+            def __init__(self, *a, **k):
+                super().__init__(*a, **k)
+                self._saved = []
+
+            def showPage(self):
+                self._saved.append(dict(self.__dict__))
+                self._startPage()
+
+            def save(self):
+                for n, state in enumerate(self._saved, 1):
+                    self.__dict__.update(state)
+                    if n > 1:
+                        self.setFont("Helvetica", 7.5)
+                        self.setFillColor(colors.HexColor("#5B6773"))
+                        self.drawString(2*cm, A4[1] - 1.3*cm, f"Credit Appraisal Memorandum — {company_name}"[:95])
+                        self.drawRightString(A4[0] - 2*cm, A4[1] - 1.3*cm, "Confidential")
+                        self.setStrokeColor(MGREY)
+                        self.setLineWidth(0.5)
+                        self.line(2*cm, A4[1] - 1.5*cm, A4[0] - 2*cm, A4[1] - 1.5*cm)
+                        self.drawString(2*cm, 1.1*cm, status)
+                        self.drawRightString(A4[0] - 2*cm, 1.1*cm, f"Page {n} of {len(self._saved)}")
+                    super().showPage()
+                super().save()
+
+        doc.build(story, canvasmaker=NumberedCanvas)
 
         safe_name = company_name.replace(" ", "_").replace("/", "-")
         return FileResponse(
             tmp_path,
             media_type="application/pdf",
             filename=f"CAM_{safe_name}.pdf",
-            background=None,
+            background=BackgroundTask(os.unlink, tmp_path),  # sent, then removed
         )
     except Exception as e:
         if os.path.exists(tmp_path):
@@ -1145,6 +1184,7 @@ def draft_cam_sections_endpoint(data: DraftSectionsRequest):
         import cam_v2
         try:
             logger.info(f"[CAMv2] Drafting detailed CAM for {company_name}, regenerate={regenerate!r}")
+            ensure_listed_name(financials)
             sections = cam_v2.generate(
                 financials, company_name, research_brief, data.rm_inputs, data.annual_report,
                 data.group_structure, llm=_llm, sector=data.sector, only=regenerate,

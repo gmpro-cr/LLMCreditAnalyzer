@@ -14,7 +14,7 @@ import logging
 import re
 from typing import Any, Dict, List, Optional
 
-import httpx
+import screener_http
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +39,41 @@ _SCHEDULES = [
     ("Cash from Investing Activity", "cash-flow"),
 ]
 
-_YEAR_RE = re.compile(r"^Mar \d{4}$")
+_YEAR_RE = re.compile(r"^[A-Z][a-z]{2} \d{4}$")
+_MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+# Amounts earned over a period (scaled when the period is not 12 months), as opposed to balances.
+_FLOWS = ("sales", "expenses", "ebitda", "other_income", "exceptional_items", "other_income_normal", "interest",
+          "depreciation", "pbt", "pat", "eps", "cfo", "cfi", "cff", "net_cash_flow", "wc_receivables", "wc_inventory",
+          "wc_payables", "direct_taxes", "capex_fixed_assets")
+
+
+def _label(head: str) -> str:
+    """'Mar 2026 18m' -> 'Mar 2026', the label the other tables use for the same period."""
+    return re.sub(r"\s+\d+m$", "", head.strip())
+
+
+def year_index(label: str) -> int:
+    """Months since year 0, so 'Dec 2025' sorts before 'Mar 2026'."""
+    return int(label[-4:]) * 12 + _MONTHS.index(label[:3])
+
+
+def _period_months(soup) -> Dict[str, int]:
+    """{period: months} for annual columns that do not cover 12 months. Companies that
+    change year-end report one long or short period, labelled ('18m') or not."""
+    sec = soup.find("section", id="profit-loss") if soup else None
+    heads = [th.get_text(" ", strip=True) for th in sec.find("tr").find_all("th")] if sec and sec.find("tr") else []
+    out, prev = {}, None
+    for h in heads:
+        lab = _label(h)
+        if not _YEAR_RE.match(lab):
+            continue
+        said = re.search(r"(\d+)m$", h)
+        gap = year_index(lab) - prev if prev is not None else 12
+        months = int(said.group(1)) if said else gap if 3 <= gap <= 18 else 12
+        if months != 12:
+            out[lab] = months
+        prev = year_index(lab)
+    return out
 
 
 def num(val) -> Optional[float]:
@@ -66,7 +100,7 @@ def _table(soup, section_id: str) -> Dict[str, Dict[str, str]]:
     rows = tbl.find_all("tr")
     if len(rows) < 2:
         return {}
-    heads = [th.get_text(" ", strip=True) for th in rows[0].find_all("th")]
+    heads = [_label(th.get_text(" ", strip=True)) for th in rows[0].find_all("th")]
     out: Dict[str, Dict[str, str]] = {}
     for tr in rows[1:]:
         tds = tr.find_all("td")
@@ -83,22 +117,23 @@ def _series(row: Dict[str, Any], periods: List[str]) -> List[Optional[float]]:
 
 
 def fetch_schedules(company_id: str, consolidated: bool) -> Dict[str, Dict[str, Dict[str, Any]]]:
-    """{parent: {item: {period: value}}}. Best effort — a failed parent is skipped."""
+    """{parent: {item: {period: value}}}. Raises SourceBusy when Screener will not answer:
+    a spread with holes gives wrong ratios, not fewer of them."""
     out: Dict[str, Dict[str, Dict[str, Any]]] = {}
     for parent, section in _SCHEDULES:
         params = {"parent": parent, "section": section}
         if consolidated:
             params["consolidated"] = "true"
+        r = screener_http.get(f"{SCREENER_BASE}/api/company/{company_id}/schedules/",
+                              params=params, headers=HEADERS, timeout=15)
         try:
-            r = httpx.get(f"{SCREENER_BASE}/api/company/{company_id}/schedules/",
-                          params=params, headers=HEADERS, timeout=15)
             r.raise_for_status()
             data = r.json()
-        except Exception as e:  # noqa: BLE001 — schedules are enrichment only
+        except Exception as e:  # noqa: BLE001 — this company has no such schedule
             logger.warning(f"[ScreenerDeep] schedule {parent} failed: {e}")
             continue
         if isinstance(data, dict):
-            out[parent] = {k: v for k, v in data.items() if isinstance(v, dict)}
+            out[parent] = {k: {_label(p): x for p, x in v.items()} for k, v in data.items() if isinstance(v, dict)}
     return out
 
 
@@ -123,9 +158,14 @@ def build_spread(soup, sched: Dict, basis: str) -> Dict[str, Any]:
     """Annual spread (last N_YEARS), quarterly results and shareholding."""
     pl, bs, cf, rat = (_table(soup, s) for s in ("profit-loss", "balance-sheet", "cash-flow", "ratios"))
     sales_row = pl.get("Sales") or pl.get("Revenue") or {}
-    years = sorted([k for k in sales_row if _YEAR_RE.match(k)], key=lambda k: int(k[-4:]))[-N_YEARS:]
+    years = sorted([k for k in sales_row if _YEAR_RE.match(k)], key=year_index)[-N_YEARS:]
+    for i in range(len(years) - 1, 0, -1):  # ABB's consolidated page jumps from 2012 to 2024
+        if year_index(years[i]) - year_index(years[i - 1]) > 18:
+            years = years[i:]
+            break
     if not years:
         return {}
+    broad, industry = industry_of(soup)
 
     def p(label):
         return _series(pl.get(label, {}), years)
@@ -160,7 +200,8 @@ def build_spread(soup, sched: Dict, basis: str) -> Dict[str, Any]:
         # Balance sheet
         "equity_capital": b("Equity Capital"),
         "reserves": b("Reserves"),
-        "borrowings": b("Borrowings"),
+        "borrowings": b("Borrowings") if bs.get("Borrowings") else b("Borrowing"),  # lenders: "Borrowing"
+        "deposits": b("Deposits"),
         "lt_borrowings": _sched(sched, "Borrowings", "Long term Borrowings", years),
         "st_borrowings": _sched(sched, "Borrowings", "Short term Borrowings", years),
         "lease_liabilities": _sched(sched, "Borrowings", "Lease Liabilities", years),
@@ -205,6 +246,12 @@ def build_spread(soup, sched: Dict, basis: str) -> Dict[str, Any]:
         "roce_pct": _series(rat.get("ROCE %", {}), years),
     }
     rows["net_worth"] = _add(rows["equity_capital"], rows["reserves"])
+    months = {y: m for y, m in _period_months(soup).items() if y in years}
+    for y, m in months.items():
+        i = years.index(y)
+        for k in _FLOWS:
+            if rows[k][i] is not None:
+                rows[k][i] = round(rows[k][i] * 12 / m, 2)
 
     ttm = {}
     if "TTM" in sales_row:
@@ -216,9 +263,19 @@ def build_spread(soup, sched: Dict, basis: str) -> Dict[str, Any]:
         "years": years,
         "rows": rows,
         "ttm": ttm,
+        "period_months": months,  # annualised above
+        "industry": industry,
+        "fi": ("insurer" if broad == "Insurance" else "bank" if broad == "Banks" or bs.get("Deposits") and pl.get("Financing Profit")
+               else "nbfc" if broad == "Finance" or pl.get("Financing Profit") else None),
         "quarters": _quarters(soup),
         "shareholding": _shareholding(soup),
     }
+
+
+def industry_of(soup) -> tuple:
+    """(broad industry, industry) from Screener's classification links."""
+    get = lambda t: next((a.get_text(" ", strip=True) for a in soup.find_all("a", title=t)), "")  # noqa: E731
+    return get("Broad Industry"), get("Industry")
 
 
 def _quarters(soup) -> Dict[str, Any]:
@@ -241,6 +298,8 @@ def _quarters(soup) -> Dict[str, Any]:
             "depreciation": _series(q.get("Depreciation", {}), keep),
             "pbt": _series(q.get("Profit before tax", {}), keep),
             "pat": _series(q.get("Net Profit", {}), keep),
+            "gnpa": _series(q.get("Gross NPA %", {}), keep),
+            "nnpa": _series(q.get("Net NPA %", {}), keep),
         },
     }
 
@@ -273,8 +332,8 @@ def segment_names(company_id: str) -> Dict[str, List[str]]:
     out: Dict[str, List[str]] = {}
     for segtype, key in (("1", "business"), ("2", "geography")):
         try:
-            r = httpx.get(f"{SCREENER_BASE}/api/segments/{company_id}/profit-loss/{segtype}/",
-                          headers=HEADERS, timeout=15)
+            r = screener_http.get(f"{SCREENER_BASE}/api/segments/{company_id}/profit-loss/{segtype}/",
+                                  headers=HEADERS, timeout=15)
             r.raise_for_status()
         except Exception:
             continue
@@ -298,7 +357,7 @@ def standalone_summary(soup) -> Dict[str, Any]:
     """Five-year headline figures of the borrower entity (standalone page)."""
     pl, bs = _table(soup, "profit-loss"), _table(soup, "balance-sheet")
     sales_row = pl.get("Sales") or pl.get("Revenue") or {}
-    years = sorted([k for k in sales_row if _YEAR_RE.match(k)], key=lambda k: int(k[-4:]))[-N_YEARS:]
+    years = sorted([k for k in sales_row if _YEAR_RE.match(k)], key=year_index)[-N_YEARS:]
     if not years:
         return {}
     return {
@@ -308,7 +367,7 @@ def standalone_summary(soup) -> Dict[str, Any]:
             "ebitda": _series(pl.get("Operating Profit", {}), years),
             "interest": _series(pl.get("Interest", {}), years),
             "pat": _series(pl.get("Net Profit", {}), years),
-            "borrowings": _series(bs.get("Borrowings", {}), years),
+            "borrowings": _series(bs.get("Borrowings") or bs.get("Borrowing") or {}, years),
             "net_worth": _add(_series(bs.get("Equity Capital", {}), years), _series(bs.get("Reserves", {}), years)),
             "investments": _series(bs.get("Investments", {}), years),
         },
@@ -321,21 +380,32 @@ def page_basis(html: str) -> str:
     return m.group(1) if m else "Standalone"
 
 
-def fetch_deep(slug: str) -> Dict[str, Any]:
+def _usable_consolidated(cons, alone) -> bool:
+    """False when the company publishes no consolidated accounts (an empty page), stopped
+    publishing them, or has under three years of them while the standalone run is longer."""
+    c, s = (build_spread(x, {}, "").get("years") or [] for x in (cons, alone))
+    if not c or not s:
+        return bool(c)
+    return year_index(c[-1]) >= year_index(s[-1]) and (len(c) >= 3 or len(s) <= len(c))
+
+
+def fetch_deep(slug: str, standalone_html: Optional[str] = None) -> Dict[str, Any]:
     """Consolidated spread (standalone when the company has no consolidated
     accounts) plus the standalone summary of the borrower entity."""
     from bs4 import BeautifulSoup
     out: Dict[str, Any] = {}
     pages = {}
     for kind, path in (("consolidated", f"/company/{slug}/consolidated/"), ("standalone", f"/company/{slug}/")):
-        try:
-            r = httpx.get(SCREENER_BASE + path, headers=HEADERS, timeout=20, follow_redirects=True)
-            r.raise_for_status()
+        if kind == "standalone" and standalone_html:  # already fetched by the caller
+            pages[kind] = (standalone_html, BeautifulSoup(standalone_html, "lxml"))
+            continue
+        r = screener_http.get(SCREENER_BASE + path, headers=HEADERS, timeout=20)  # SourceBusy: never fall back to the other basis
+        if r.status_code == 200:
             pages[kind] = (r.text, BeautifulSoup(r.text, "lxml"))
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"[ScreenerDeep] {kind} page failed for {slug}: {e}")
     if not pages:
         return {}
+    if "consolidated" in pages and "standalone" in pages and not _usable_consolidated(pages["consolidated"][1], pages["standalone"][1]):
+        del pages["consolidated"]
     html, soup = pages.get("consolidated") or pages["standalone"]
     basis = page_basis(html) if "consolidated" in pages else "Standalone"
     m = re.search(r'data-company-id="(\d+)"', html)
