@@ -1,10 +1,8 @@
-import { useState } from "react";
 import type { CamSummary, MemoSection } from "@workspace/api-client-react";
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
-import { useToast } from "@/hooks/use-toast";
 
 type Decision = NonNullable<CamSummary["decision"]>;
 
@@ -130,28 +128,4 @@ export function SubmitDialog({ open, onOpenChange, unreviewed, openItems, otherC
       </AlertDialogContent>
     </AlertDialog>
   );
-}
-
-/** The engine can take a minute to wake; a plain link gave no sign and saved errors as a file. */
-export function useExportPdf(caseId: number) {
-  const [exporting, setExporting] = useState(false);
-  const { toast } = useToast();
-  const exportPdf = async (borrower: string) => {
-    setExporting(true);
-    try {
-      const res = await fetch(`${import.meta.env.VITE_API_URL || ""}/api/cases/${caseId}/export-pdf`);
-      if (!res.ok) throw new Error(String(res.status));
-      const url = URL.createObjectURL(await res.blob());
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `CAM_${borrower.replace(/[^a-zA-Z0-9]+/g, "_")}.pdf`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 10_000);
-    } catch {
-      toast({ title: "Could not prepare the PDF", description: "The engine may still be waking up. Try again in a minute.", variant: "destructive" });
-    } finally {
-      setExporting(false);
-    }
-  };
-  return { exporting, exportPdf };
 }
