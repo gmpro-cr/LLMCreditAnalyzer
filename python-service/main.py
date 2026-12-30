@@ -777,6 +777,8 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
             HRFlowable, KeepTogether,
         )
         from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        from cam_v2 import is_number_column
 
         PAGE_W = A4[0] - 4 * cm   # usable width
         NAVY   = colors.HexColor('#13202F')   # the app's ink
@@ -852,12 +854,16 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
             weights = [max(min(l + 1, 46 if j == 0 else 34), head_word[j] + 2, 6) for j, l in enumerate(longest)]
             total = sum(weights) or 1
             col_w = [PAGE_W * w / total for w in weights]
-            wide = n_cols >= 8
             # Hard floor: the longest single word in a column must fit on one line
             # ("FY27E" wrapped to "FY27 / E"); take the space from wider columns.
-            per_char = 3.75 if wide else 4.9
-            longest_word = [max((len(w) for r in plain for w in r[j].split()), default=1) for j in range(n_cols)]
-            floor = [min(longest_word[j] * per_char + (8 if wide else 12), PAGE_W * 0.45) for j in range(n_cols)]
+            def word_floor(small: bool) -> list[float]:
+                hdr, cell, pad = (s_tbl_hdr_sm, s_tbl_cell_sm, 6) if small else (s_tbl_hdr, s_tbl_cell, 10)
+                return [min(PAGE_W * 0.45, pad + 1 + max(
+                    (stringWidth(w, 'Helvetica-Bold', hdr.fontSize if k == 0 else cell.fontSize)
+                     for k, r in enumerate(plain) for w in r[j].split()), default=0)) for j in range(n_cols)]
+            # Smaller type when there are many columns or the words would not fit.
+            wide = n_cols >= 8 or sum(word_floor(False)) >= PAGE_W
+            floor = word_floor(wide)
             if sum(floor) < PAGE_W:
                 for _ in range(3):
                     short = [j for j in range(n_cols) if col_w[j] < floor[j]]
@@ -872,12 +878,8 @@ async def export_pdf_endpoint(data: ExportPdfRequest):
                         col_w[j] -= need * (col_w[j] - floor[j]) / room
             # Right-align only numeric columns; text columns (Mitigant, Remarks,
             # Facility Type) were right-aligned too and read badly.
-            num_re = _re.compile(r'^(?:[<>]=?\s*)?[-+]?(?:Rs\s*)?[\d,]+(?:\.\d+)?\s*(?:x|%|Cr)?$|^[—-]$')
             body = [r + [''] * (n_cols - len(r)) for r in rows[1:]]
-            numeric_col = [
-                j > 0 and sum(bool(num_re.match(r[j].replace('*', '').strip())) for r in body) * 2 >= len(body)
-                for j in range(n_cols)
-            ]
+            numeric_col = [j > 0 and is_number_column([r[j] for r in body]) for j in range(n_cols)]
             pdf_rows = []
             for i, row in enumerate(rows):
                 # Pad short rows
