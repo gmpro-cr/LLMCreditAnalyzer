@@ -139,13 +139,31 @@ def scrub_assurances(text: str, rm_has_conduct: bool) -> str:
     return _ASSURANCES.sub("account conduct [RM to provide: account conduct]", text or "")
 
 
+_NUMBER_CELL = re.compile(r"^[<>≥≤]?=?\s*[-+(]*\s*(?:₹|Rs\.?)?\s*[-+]?[\d,]+(?:\.\d+)?\s*(?:x|%|Cr)?\)?$")
+
+
+def is_number_column(cells: List[Any]) -> bool:
+    """True when at least half of the filled cells are numbers. Dashes say nothing about a column."""
+    filled = [c for c in (str(v if v is not None else "").replace("*", "").strip() for v in cells) if c not in ("", "—", "–", "-")]
+    return not filled or 2 * sum(bool(_NUMBER_CELL.match(c)) for c in filled) >= len(filled)
+
+
+def clip(text: Any, limit: int) -> str:
+    """Tidy extracted text for a table cell; if it is too long, end on a whole word with an ellipsis."""
+    t = re.sub(r"^[-–•]\s+", "", " ".join(str(text or "").split()))
+    if len(t) > limit:
+        t = t[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–") + "…"
+    return t or "—"
+
+
 def table(head: List[str], rows: List[List[str]], align_right_from: int = 1) -> str:
+    """Markdown table. From align_right_from on, columns that hold numbers are right-aligned."""
     if not rows:
         return ""
-    sep = "|" + "|".join("---" if i < align_right_from else "---:" for i in range(len(head))) + "|"
-    out = ["| " + " | ".join(head) + " |", sep]
-    out += ["| " + " | ".join(str(c) if c not in (None, "") else "—" for c in r) + " |" for r in rows]
-    return "\n".join(out)
+    cells = [["—" if c in (None, "") else " ".join(str(c).replace("|", "/").split()) for c in r] for r in rows]
+    right = [i >= align_right_from and is_number_column([r[i] for r in cells if i < len(r)]) for i in range(len(head))]
+    sep = "|" + "|".join("---:" if x else "---" for x in right) + "|"
+    return "\n".join(["| " + " | ".join(head) + " |", sep] + ["| " + " | ".join(r) + " |" for r in cells])
 
 
 def bullets(items: List[str]) -> str:
@@ -477,7 +495,7 @@ def cost_table(ctx: Dict[str, Any]) -> str:
 def segment_table(ctx: Dict[str, Any]) -> str:
     segs = _ar_topic(ctx["ar"], "business").get("segments") or []
     rows = [[s.get("name") or "—", fa(s.get("revenue_cr")), fp(s.get("share_pct")) if s.get("share_pct") else "—",
-             (s.get("comment") or "")[:160]] for s in segs[:12] if s.get("name")]
+             clip(s.get("comment"), 240)] for s in segs[:12] if s.get("name")]
     return table(["Segment / business", "Revenue (₹ Cr)", "Share", "Comment"], rows, align_right_from=1)
 
 
@@ -590,8 +608,8 @@ def instruments_table(ctx: Dict[str, Any]) -> str:
             continue
         seen.add(key)
         rows.append([i.get("type"), "Secured" if i.get("secured") else "Unsecured" if i.get("secured") is False else "—",
-                     fa(i.get("amount_cr")), i.get("pricing") or "—", (i.get("repayment") or "—")[:90],
-                     (i.get("covenant_or_trigger") or i.get("security") or "—")[:110]])
+                     fa(i.get("amount_cr")), i.get("pricing") or "—", clip(i.get("repayment"), 160),
+                     clip(i.get("covenant_or_trigger") or i.get("security"), 300)])
     return table(["Instrument", "Nature", "Amount (₹ Cr)", "Pricing", "Repayment", "Security / trigger"],
                  rows[:14], align_right_from=2)
 
@@ -677,7 +695,7 @@ def stress_split(ctx: Dict[str, Any]) -> str:
 
 def ratings_table(ctx: Dict[str, Any]) -> str:
     rs = _ar_topic(ctx["ar"], "ratings").get("ratings") or []
-    rows = [[r.get("agency"), (r.get("facility") or "—")[:70], r.get("rating") or "—", r.get("outlook") or "—",
+    rows = [[r.get("agency"), clip(r.get("facility"), 140), r.get("rating") or "—", r.get("outlook") or "—",
              r.get("action") or "—", r.get("as_of") or "—"] for r in rs if r.get("agency")]
     return table(["Agency", "Facility / instrument", "Rating", "Outlook", "Action", "As of"], rows, align_right_from=99)
 

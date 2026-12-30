@@ -137,9 +137,9 @@
   --chart-4: 199 89% 48%; /* Sky */
   --chart-5: 280 65% 60%; /* Purple */
 
-  --app-font-sans: 'Geist', system-ui, sans-serif;
-  --app-font-serif: 'Source Serif 4', Georgia, serif;
-  --app-font-mono: 'Geist Mono', ui-monospace, monospace;
+  --app-font-sans: 'Geist Variable', 'Geist', system-ui, sans-serif;
+  --app-font-serif: 'Source Serif 4 Variable', 'Source Serif 4', Georgia, serif;
+  --app-font-mono: 'Geist Mono Variable', 'Geist Mono', ui-monospace, monospace;
   
   --radius: 0.5rem;
 
