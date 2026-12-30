@@ -75,6 +75,7 @@
     "zod": "catalog:"
   },
   "dependencies": {
+    "pdfjs-dist": "6.5.438",
     "react-markdown": "^10.1.0",
     "rehype-sanitize": "^6.0.0",
     "remark-gfm": "^4.0.1"

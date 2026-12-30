@@ -34,9 +34,10 @@ import { OutageState } from "@/components/outage-state";
 import { isDataUnavailable } from "@/lib/query-state";
 import { formatCr, formatDateTime, caseRef, facilityLabel } from "@/lib/format";
 import { useToast } from "@/hooks/use-toast";
-import { AssessmentPanel, SourceNote, SubmitDialog, useExportPdf } from "./assessment";
+import { AssessmentPanel, SourceNote, SubmitDialog } from "./assessment";
 import { Textarea } from "@/components/ui/textarea";
 import { MarkdownView } from "@/components/markdown-view";
+import { PdfViewer } from "@/components/pdf-viewer";
 
 // ── Memorandum outline ─────────────────────────────────────────────────────
 
@@ -306,8 +307,8 @@ const AGENT_TOOL_LABEL: Record<string, string> = {
   finish: "Finished the investigation",
 };
 
-function AgentPanel({ run, caseId, onCancel, cancelling, onRetry }: {
-  run: AgentRun; caseId: number; onCancel: () => void; cancelling: boolean; onRetry: () => void;
+function AgentPanel({ run, onViewPdf, onCancel, cancelling, onRetry }: {
+  run: AgentRun; onViewPdf: () => void; onCancel: () => void; cancelling: boolean; onRetry: () => void;
 }) {
   const active = AGENT_ACTIVE.includes(run.status);
   const [now, setNow] = useState(() => Date.now());
@@ -375,9 +376,7 @@ function AgentPanel({ run, caseId, onCancel, cancelling, onRetry }: {
           {reasons.length > 0 && <ul className="mt-2 list-disc pl-5 text-xs text-foreground">{reasons.map((r) => <li key={r}>{r}</li>)}</ul>}
         </div>
         {run.imported && (
-          <Button variant="outline" size="sm" asChild>
-            <a href={`${import.meta.env.VITE_API_URL || ""}/api/cases/${caseId}/agent/pdf`}>Agent's PDF with sources</a>
-          </Button>
+          <Button variant="outline" size="sm" onClick={onViewPdf}>View agent's PDF with sources</Button>
         )}
       </div>
     );
@@ -444,7 +443,7 @@ export default function CaseDetail() {
   const deepUrl = (dataRoom?.extractedData?.financials as { deep?: { url?: string } } | undefined)?.deep?.url;
   const symbol = summary?.entity?.ticker ?? deepUrl?.match(/\/company\/([^/]+)\//)?.[1] ?? "";
   const mismatch = summary?.entity?.status === "mismatch";
-  const { exporting, exportPdf } = useExportPdf(id);
+  const [pdf, setPdf] = useState<"memo" | "agent" | null>(null);
   const [confirmSubmit, setConfirmSubmit] = useState(false);
 
   const openRoom = (panel: DataRoomPanel) => { setRoomPanel(panel); setTab("dataroom"); window.scrollTo({ top: 0, behavior: "smooth" }); };
@@ -645,9 +644,7 @@ export default function CaseDetail() {
               <Button variant="outline" size="sm" onClick={handleGenerate} disabled={generating || agentActive}>
                 {generating ? <><PiSpinnerLight className="mr-2 h-4 w-4 animate-spin" />Drafting…</> : missingFinancials ? "Add financials first" : hasContent ? "Regenerate draft" : "Generate draft"}
               </Button>
-              <Button variant="outline" size="sm" onClick={() => exportPdf(caseData.borrowerName)} disabled={exporting || !hasContent}>
-                {exporting ? <><PiSpinnerLight className="mr-2 h-4 w-4 animate-spin" />Preparing PDF…</> : "Export PDF"}
-              </Button>
+              <Button variant="outline" size="sm" onClick={() => setPdf("memo")} disabled={!hasContent}>View PDF</Button>
               {status === "draft" && (
                 <Button size="sm" disabled={!hasContent}
                   onClick={() => (reviewed < ordered.length || openItems.length || mismatch ? setConfirmSubmit(true) : setStatus("in_review", "Submitted for credit review"))}>
@@ -735,7 +732,7 @@ export default function CaseDetail() {
             )}
             {generating && <GenerationProgress startedAt={startedAt} />}
             {agentRun && agentRun.status !== "none" && (
-              <AgentPanel run={agentRun} caseId={id} onCancel={handleCancelAgent} cancelling={cancelAgent.isPending} onRetry={handleAgent} />
+              <AgentPanel run={agentRun} onViewPdf={() => setPdf("agent")} onCancel={handleCancelAgent} cancelling={cancelAgent.isPending} onRetry={handleAgent} />
             )}
             {!generating && shownError && (
               <div className="mb-4 flex flex-wrap items-start gap-4 rounded border border-risk/25 bg-risk-bg p-5" role="alert">
@@ -850,6 +847,14 @@ export default function CaseDetail() {
             </RailBox>
           </aside>
         </div>
+      )}
+      {pdf && (
+        <PdfViewer
+          url={`${import.meta.env.VITE_API_URL || ""}/api/cases/${id}/${pdf === "agent" ? "agent/pdf" : "export-pdf"}`}
+          title={`${caseData.borrowerName}: ${pdf === "agent" ? "agent's memorandum" : "credit memorandum"}`}
+          filename={`CAM_${caseData.borrowerName.replace(/[^a-zA-Z0-9]+/g, "_")}${pdf === "agent" ? "_agent" : ""}.pdf`}
+          onClose={() => setPdf(null)}
+        />
       )}
       <SubmitDialog
         open={confirmSubmit}
