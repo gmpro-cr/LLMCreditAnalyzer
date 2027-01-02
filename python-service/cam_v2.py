@@ -20,6 +20,7 @@ import decision as decision_mod
 import claims
 import grounding
 import organogram as og
+from annual_report import renormalise
 from cam_tables import COVENANTS, _inr, peer_table
 from credit_score import apply_caps, compute_scorecard, format_scorecard_md
 from ews_checklist import format_ews_checklist_md
@@ -735,11 +736,18 @@ def lenders_table(ctx: Dict[str, Any]) -> str:
     return table(["Lender", "Facility", "Sanctioned (₹ Cr)", "Outstanding (₹ Cr)", "Security", "Remarks"], rows, align_right_from=2)
 
 
+def _reported(item: Dict[str, Any], field: str, unit_key: str = "unit") -> str:
+    """₹ crore, or the amount as the report gives it: a dash would read as nil."""
+    if item.get(field + "_cr") is None and item.get(field) not in (None, ""):
+        return f"{item[field]} {item.get(unit_key) or '(unit not stated)'} — verify"
+    return fa(item.get(field + "_cr"))
+
+
 def contingent_table(ctx: Dict[str, Any]) -> str:
     c = _ar_topic(ctx["ar"], "contingent")
-    rows = [[i.get("nature"), fa(i.get("current_year_cr")), fa(i.get("previous_year_cr"))] for i in c.get("items") or [] if i.get("nature")]
-    if c.get("capital_commitments_cr") is not None:
-        rows.append(["Capital commitments (not provided for)", fa(c["capital_commitments_cr"]), "—"])
+    rows = [[i.get("nature"), _reported(i, "current_year"), _reported(i, "previous_year")] for i in c.get("items") or [] if i.get("nature")]
+    if c.get("capital_commitments_cr") is not None or c.get("capital_commitments"):
+        rows.append(["Capital commitments (not provided for)", _reported(c, "capital_commitments", "capital_commitments_unit"), "—"])
     return table([f"Contingent liabilities & commitments ({c.get('basis') or 'per annual report'})", "Current year (₹ Cr)",
                   "Previous year (₹ Cr)"], rows)
 
@@ -747,7 +755,7 @@ def contingent_table(ctx: Dict[str, Any]) -> str:
 def rpt_table(ctx: Dict[str, Any]) -> str:
     items = _ar_topic(ctx["ar"], "related_party").get("items") or []
     items = sorted([i for i in items if i.get("party")], key=lambda i: -(as_number(i.get("amount_cr")) or 0))[:12]
-    rows = [[i.get("party"), i.get("relationship") or "—", i.get("nature") or "—", fa(i.get("amount_cr"))] for i in items]
+    rows = [[i.get("party"), i.get("relationship") or "—", i.get("nature") or "—", _reported(i, "amount")] for i in items]
     return table(["Related party", "Relationship", "Nature", "Amount (₹ Cr)"], rows, align_right_from=3)
 
 
@@ -1270,7 +1278,7 @@ def build_ctx(financials: Dict[str, Any], company: str, research: str, rm: Dict[
     ci = financials.get("company_info") or {}
     ctx = {
         "company": company, "sector": sector or ci.get("industry"), "fin": financials, "deep": deep,
-        "cma": cm, "ratios": ratios, "rm": rm or {}, "ar": ar or {}, "group": group or {},
+        "cma": cm, "ratios": ratios, "rm": rm or {}, "ar": renormalise(ar), "group": group or {},
         "research": research or "", "about": ci.get("about"), "key_points": ci.get("key_points") or [],
         "entity": source_entity(company, financials),
     }

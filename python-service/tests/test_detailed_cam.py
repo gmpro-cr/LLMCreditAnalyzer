@@ -1,5 +1,8 @@
 """Detailed CAM (v2): CMA engine, annual-report helpers, organogram and composer."""
+import copy
 import json
+
+import pytest
 
 import annual_report as ar
 import cam_v2
@@ -167,3 +170,25 @@ def test_negative_working_capital_cycle_is_not_weak_liquidity():
 
 def test_zero_amount_reads_nil():
     assert cam_v2.fa(0) == "Nil" and cam_v2.fa(0.0) == "Nil" and cam_v2.fa(None) == "—"
+
+
+@pytest.mark.parametrize("unit,cr", [
+    ("crore of INR", 64.46), ("H crores", 64.46), ("₹ in Crores", 64.46), ("Rs. Cr.", 64.46), ("INR lakhs", 0.64), ("(₹ in million)", 6.45), ("Lacs", 0.64),
+    ("USD million", None), ("crore units", None), ("lakh crore", None), ("EUR", None), ("$ mn", None), ("", None), (None, None),
+])
+def test_unit_wording_does_not_lose_the_amount(unit, cr):
+    """Hero's ₹64.46 "crore of INR" became a dash, and the memo said contingent liabilities were nil."""
+    assert ar.to_crore(64.46, unit) == cr
+
+
+def test_saved_annual_report_amounts_are_repaired_and_never_shown_as_blank():
+    saved = {"topics": {
+        "contingent": {"items": [{"nature": "Income tax", "unit": "crore of INR", "current_year": 64.46, "previous_year": 182.27, "current_year_cr": None, "previous_year_cr": None},
+                                 {"nature": "Overseas claim", "unit": "USD million", "current_year": 5, "previous_year": None, "current_year_cr": None, "previous_year_cr": None}],
+                       "capital_commitments": 2199.97, "capital_commitments_unit": "crore of INR", "capital_commitments_cr": None},
+        "related_party": {"items": [{"party": "Parent", "amount": 4792, "unit": "H crores", "amount_cr": None}]}}}
+    ctx = cam_v2.build_ctx({"deep": copy.deepcopy(DEEP), "facility": {"type": "term_loan", "amount_inr": 1e7}}, "Co", "", {}, saved, {})
+    t = cam_v2.contingent_table(ctx)
+    assert "| Income tax | 64.5 | 182 |" in t and "2,200" in t
+    assert "5 USD million" in t  # not converted, but not hidden either
+    assert "4,792" in cam_v2.rpt_table(ctx)

@@ -12,6 +12,7 @@ Pipeline (deterministic page-finding, then one small LLM extraction per topic):
   -> amounts normalised to ₹ crore in Python (the report states its unit).
 Every extracted item keeps the page numbers it came from, so the CAM can cite them.
 """
+import copy
 import json
 import logging
 import os
@@ -32,6 +33,11 @@ HEADERS = {
 
 # ₹ per unit, to convert reported figures to crore.
 UNIT_TO_CRORE = {"crore": 1.0, "lakh": 0.01, "million": 0.1, "thousand": 0.0001, "rupee": 1e-7}
+_SCALE = {"crore": "crore", "crores": "crore", "cr": "crore", "crs": "crore", "lakh": "lakh", "lakhs": "lakh", "lac": "lakh", "lacs": "lakh",
+          "million": "million", "millions": "million", "mn": "million", "thousand": "thousand", "thousands": "thousand"}
+# Words that may surround the scale in a rupee amount. PDF text often turns the rupee sign into "H" or "I".
+_RUPEE = {"rupee", "rupees", "rs", "inr", "₹"}
+_FILLER = _RUPEE | {"of", "in", "indian", "amount", "amounts", "h", "i"}
 
 # topic -> (keyword regexes, max pages, char cap)
 TOPICS: Dict[str, tuple] = {
@@ -196,18 +202,29 @@ def to_crore(value, unit) -> Optional[float]:
         v = float(str(value).replace(",", ""))
     except (TypeError, ValueError):
         return None
-    u = str(unit or "").strip().lower()
-    u = {"crores": "crore", "cr": "crore", "lakhs": "lakh", "millions": "million", "mn": "million",
-         "thousands": "thousand", "rupees": "rupee", "rs": "rupee", "inr": "rupee"}.get(u, u)
-    factor = UNIT_TO_CRORE.get(u)
-    return round(v * factor, 2) if factor is not None else None
+    words = re.findall(r"[^\W\d_]+|[^\w\s.,()/:-]", str(unit or "").lower())
+    scales = [_SCALE[w] for w in words if w in _SCALE]
+    # Two scales ("lakh crore"), another currency or any other word: not ours to interpret.
+    if len(scales) > 1 or any(w not in _SCALE and w not in _FILLER for w in words):
+        return None
+    if not scales and not _RUPEE.intersection(words):
+        return None
+    return round(v * UNIT_TO_CRORE[scales[0] if scales else "rupee"], 2)
 
 
-def _normalise(topic: str, data: dict) -> dict:
-    """Convert reported amounts to ₹ crore (keeps the raw value + unit too)."""
+def renormalise(ar: dict) -> dict:
+    """Saved annual-report data, with amounts an earlier version could not convert filled in."""
+    topics = (ar or {}).get("topics")
+    if not isinstance(topics, dict):
+        return ar or {}
+    return {**ar, "topics": {k: _normalise(k, copy.deepcopy(v), keep=True) if isinstance(v, dict) else v for k, v in topics.items()}}
+
+
+def _normalise(topic: str, data: dict, keep: bool = False) -> dict:
+    """Convert reported amounts to ₹ crore (keeps the raw value + unit too). keep: leave amounts already converted."""
     def conv(item: dict, fields: List[str], unit_key: str = "unit"):
         for f in fields:
-            if f in item:
+            if f in item and not (keep and item.get(f + "_cr") is not None):
                 item[f + "_cr"] = to_crore(item.get(f), item.get(unit_key))
     if topic == "group":
         for e in data.get("entities", []) or []:
@@ -218,8 +235,7 @@ def _normalise(topic: str, data: dict) -> dict:
     elif topic == "contingent":
         for e in data.get("items", []) or []:
             conv(e, ["current_year", "previous_year"])
-        data["capital_commitments_cr"] = to_crore(data.get("capital_commitments"),
-                                                  data.get("capital_commitments_unit"))
+        conv(data, ["capital_commitments"], "capital_commitments_unit")
     elif topic == "related_party":
         for e in data.get("items", []) or []:
             conv(e, ["amount"])
