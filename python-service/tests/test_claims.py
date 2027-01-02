@@ -157,3 +157,11 @@ def test_lenders_and_empty_cases_do_not_crash():
 
 def test_legacy_cagr_spans_the_real_years():
     assert cma.years_between("Mar 2022", "Mar 2026") == 4.0 and public_data.years_between is cma.years_between
+
+
+def test_turned_positive_across_a_missing_year():
+    """First live redraft: FY24 absent, so "turning positive in FY25" had no prior year to test and passed."""
+    ctx = cam_v2.build_ctx({"deep": {**_gap(), "rows": {**_gap()["rows"], "pat": [-22, 29, 112, 157, 184]}}, "facility": FAC}, "Co", "", {}, {}, {})
+    got = claims.check({"financial_analysis": "PAT turning positive at ₹157 Cr in FY25 and rising to ₹184 Cr in FY26."}, ctx)
+    assert [c["issue"] for c in got] == ["PAT was already positive in FY23 (₹112 Cr)"]
+    assert claims.check({"financial_analysis": "PAT turned positive at ₹29 Cr in FY22."}, ctx) == []

@@ -202,9 +202,11 @@ def _direction(s: str, f: Facts):
         metric = _metric_at(s, m.start())
         ym = re.search(r"^(?:(?!\bvs|versus|compared|against|following|from)[^.;]){0,45}?" + _FY, s[m.end():])
         year = int(ym.group(1)) if ym else f.years[-1]
-        before = f.get(f.main, metric, year - 1)
+        # The latest reported year before it: the year just before may be missing from the accounts.
+        was = max((y for y in f.series[f.main].get(metric, {}) if y < year), default=None)
+        before = f.get(f.main, metric, was)
         if metric and before is not None and before > 0 and not re.search(r"net loss|from a loss|from negative", s, re.I):
-            yield "direction", f"{LABEL[metric]} was already positive in FY{year - 1:02d} ({_amt(before)})"
+            yield "direction", f"{LABEL[metric]} was already positive in FY{was:02d} ({_amt(before)})"
     for m in re.finditer(rf"(?:recover\w*|rebound\w*)\s+to {_AMT}[\s,(]*(?:in\s+)?{_FY}", s, re.I):
         metric, v, year = _metric_at(s, m.start()), _n(m.group(1)), int(m.group(2))
         before = f.get(_basis_at(s, m.start()) or f.main, metric, year - 1)
