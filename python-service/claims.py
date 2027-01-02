@@ -345,6 +345,8 @@ def _scenarios(s: str, listed: bool = False) -> List[str]:
     sales = {n for n in ("10", "15") if re.search(rf"(?<![\d.]){n}(?:\.0+)?\s?%[^.;]{{0,25}}(?:sales|revenue)|(?:sales|revenue)[^.;%]{{0,25}}(?<![\d.]){n}(?:\.0+)?\s?%", s, re.I)}
     margin = {n for n in ("2", "5") if re.search(rf"(?<![\d.]){n}(?:\.0+)?[\s-]?(?:pp\b|percentage[- ]points?)", s, re.I)}
     both: List[str] = []
+    if listed and re.search(r"combined (?:stress|shock|sales and (?:EBITDA )?margin)", s, re.I):   # named without its percentages
+        both = ["Sales -10% and margin -2 pp"]
     if "10" in sales and "2" in margin and re.search(r"combin|coupled|together| and | with ", s, re.I):
         both = ["Sales -10% and margin -2 pp"] + (["Sales -15%"] if "15" in sales else []) + (["EBITDA margin -5 pp"] if "5" in margin else [])
         if not listed:

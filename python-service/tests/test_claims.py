@@ -376,3 +376,13 @@ def test_growth_that_only_equals_the_median():
     ctx = _table_ctx()
     assert [i for _k, i in _say("On a standalone basis growth of 9.8% YoY in the latest quarter outpaces the peer median of 9.8%.", ctx, "peer_comparison")] == ["9.8% only equals the median of 9.8%"]
     assert _say("On a standalone basis growth of 9.8% outpaces the peer median of 7.1%.", ctx, "peer_comparison") == []
+
+
+def test_the_combined_stress_named_without_its_numbers():
+    """Live Krsnaa: a correct list was reported because "a combined sales and margin drop" carries no percentages."""
+    ctx = _table_ctx()
+    s = _stress(ctx)
+    m5, s15, both = s["EBITDA margin -5 pp"], s["Sales -15%"], s["Sales -10% and margin -2 pp"]
+    for last in ("a combined sales and margin drop", "combined sales and margin shocks"):
+        assert _say(f"DSCR falls to {m5:.2f}x under a -5 pp EBITDA margin drop, {both:.2f}x under {last}, and {s15:.2f}x under a -15% sales drop.", ctx) == []
+    assert [k for k, _ in _say(f"DSCR falls to {both:.2f}x under a -5 pp EBITDA margin drop.", ctx)] == ["table"]
