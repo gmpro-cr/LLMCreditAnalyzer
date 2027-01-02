@@ -148,7 +148,9 @@ def _basis_and_year(s: str, f: Facts):
 
 def _rates(s: str, f: Facts):
     # "up 11.2% YoY from ₹15,682 Cr" after the later amount, or "9.7% from ₹A to ₹B".
-    pair = [(m.group(1), m.group(2), m.group(3), m.group(0)) for m in re.finditer(rf"{_AMT}[^₹%;]{{0,60}}?{_PCT}[^₹%;]{{0,40}}?\bfrom {_AMT}(?![^₹%;]{{0,25}}\bto ₹)", s)]
+    # An amount that itself follows "from" is another starting point, not the later amount.
+    pair = [(m.group(1), m.group(2), m.group(3), m.group(0)) for m in re.finditer(rf"{_AMT}[^₹%;]{{0,60}}?{_PCT}[^₹%;]{{0,40}}?\bfrom {_AMT}(?![^₹%;]{{0,25}}\bto ₹)", s)
+            if not re.search(r"\bfrom (?:[a-z]+ ){0,4}$", s[:m.start()], re.I)]
     pair += [(m.group(3), m.group(1), m.group(2), m.group(0)) for m in re.finditer(rf"{_PCT}[^₹%;]{{0,40}}?\bfrom {_AMT}[^₹%;]{{0,25}}\bto {_AMT}", s)]
     for now, pct, was, span in pair:
         now, pct, was = _n(now), float(pct), _n(was)
@@ -307,13 +309,19 @@ def _thresholds(s: str):
             yield "table", f"{v:.2f}x is {'below' if v < limit else 'above'} {limit:.2f}x, not {'above' if m.group('up') else 'within'} it"
 
 
-def _scenarios(s: str) -> List[str]:
-    """Stress cases named in the sentence, by the names used in the sensitivity table."""
+def _scenarios(s: str, listed: bool = False) -> List[str]:
+    """Stress cases named in the sentence, by the names used in the sensitivity table.
+
+    listed: the sentence quotes several stressed values, so the single cases stand beside the combined one."""
     sales = {n for n in ("10", "15") if re.search(rf"(?<![\d.]){n}\s?%[^.;]{{0,25}}(?:sales|revenue)|(?:sales|revenue)[^.;%]{{0,25}}(?<![\d.]){n}\s?%", s, re.I)}
     margin = {n for n in ("2", "5") if re.search(rf"(?<![\d.]){n}[\s-]?(?:pp\b|percentage[- ]points?)", s, re.I)}
+    both: List[str] = []
     if "10" in sales and "2" in margin and re.search(r"combin|coupled|together| and | with ", s, re.I):
-        return ["Sales -10% and margin -2 pp"] + (["Sales -15%"] if "15" in sales else []) + (["EBITDA margin -5 pp"] if "5" in margin else [])
-    return ([f"Sales -{n}%" for n in sorted(sales)] + [f"EBITDA margin -{n} pp" for n in sorted(margin)]
+        both = ["Sales -10% and margin -2 pp"] + (["Sales -15%"] if "15" in sales else []) + (["EBITDA margin -5 pp"] if "5" in margin else [])
+        if not listed:
+            return both
+        both = both[:1]
+    return (both + [f"Sales -{n}%" for n in sorted(sales)] + [f"EBITDA margin -{n} pp" for n in sorted(margin)]
             + (["Interest rate +200 bps"] if re.search(r"200\s?(?:bps|basis)", s, re.I) else []))
 
 
@@ -323,11 +331,12 @@ def _case(name: str) -> str:
 
 def _stress(s: str, ctx: Dict[str, Any]):
     rows = {r["scenario"]: r.get("dscr") for r in ctx["cma"].get("sensitivity") or [] if r.get("dscr") is not None}
-    named = [n for n in _scenarios(s) if n in rows]
-    if not named:
-        return
     close = lambda a, b: abs(a - b) < 0.006  # noqa: E731
     quoted = [_n(m.group(1)) for m in re.finditer(_X, s) if _ratio_at(s, m.start())[0] == "dscr"]
+    stressed = {v for v in quoted if any(close(v, d) for n, d in rows.items() if n != "Base case")}
+    named = [n for n in _scenarios(s, len(stressed) > 1) if n in rows]
+    if not named:
+        return
     allowed = [rows[n] for n in named] + [rows.get("Base case", -1)]
     for v in quoted:
         whose = [n for n, d in rows.items() if close(d, v)]

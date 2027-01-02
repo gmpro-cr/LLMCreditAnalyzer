@@ -305,3 +305,20 @@ def test_yearly_repayment_and_quarter_margin_are_not_false_alarms():
     fc = out["_summary"]["figure_check"]
     assert not [u for u in fc["untraced"] if u["section"] == "leverage_debt" and "₹" in u["figure"]]
     assert not [m for m in fc["mismatched"] if m["ratio"] == "EBITDA MARGIN"]
+
+
+def test_a_list_of_stress_cases_that_ends_with_the_combined_one():
+    """Live Bharat Forge redraft: naming the combined case hid the single ones, so correct figures were reported."""
+    ctx = _table_ctx()
+    by = {r["scenario"]: r["dscr"] for r in ctx["cma"]["sensitivity"]}
+    s10, m2, bps, both = (by[k] for k in ("Sales -10%", "EBITDA margin -2 pp", "Interest rate +200 bps", "Sales -10% and margin -2 pp"))
+    text = (f"DSCR stays above 1.25x, registering {s10:.2f}x under a 10% sales decline, {m2:.2f}x under a 2 percentage point margin contraction, "
+            f"{bps:.2f}x under a 200 bps rate hike, and {both:.2f}x under combined sales and margin stress.")
+    assert not [c for c in _say(text, ctx) if "is the DSCR for" in c[1]]
+    assert [c for c in _say(f"DSCR falls from {by['Base case']:.2f}x to {s10:.2f}x under a combined 10% sales decline and 2 pp margin contraction.", ctx)
+            if "is the DSCR for" in c[1]]
+
+
+def test_two_starting_amounts_are_not_a_growth_pair():
+    assert run("PAT was a loss of ₹90 Cr, down 131.7% YoY from a profit of ₹284 Cr in Jun 2025 and dropping 138.6% sequentially from ₹233 Cr in Mar 2026.", "interim_performance") == []
+    assert run("Debt moved from ₹100 Cr to ₹150 Cr, up 90% from ₹100 Cr.")
