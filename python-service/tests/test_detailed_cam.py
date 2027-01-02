@@ -192,3 +192,55 @@ def test_saved_annual_report_amounts_are_repaired_and_never_shown_as_blank():
     assert "| Income tax | 64.5 | 182 |" in t and "2,200" in t
     assert "5 USD million" in t  # not converted, but not hidden either
     assert "4,792" in cam_v2.rpt_table(ctx)
+
+
+def _auditor(*conf):
+    return cam_v2.auditor_md({"ar": {"topics": {"auditor": {"auditor": "X & Co", "opinion": "unmodified", "caro_confirmations": list(conf)}}}})
+
+
+GIVEN = ["In respect of loans granted by the Company, there is no amount overdue for more than ninety days.",
+         "the repayment of principal and payment of interest has been stipulated and the repayments or receipts have been regular except for the cases mentioned",
+         "The Company has not granted any loans or advances in the nature of loans repayable on demand.",
+         "No loan granted by the Company which has fallen due has been renewed to settle the overdue of existing loans given to the same parties."]
+OWN = ["The Company has not defaulted in repayment of loans or other borrowings to any lender.",
+       "The Company has not been declared a wilful defaulter by any bank.",
+       "Term loans were applied for the purpose for which they were obtained.",
+       "Funds raised on short-term basis have not been used for long-term purposes."]
+
+
+def test_loans_given_are_not_shown_as_the_borrowers_repayment_record():
+    """Hero and Bharat Forge: remarks on loans the company GAVE sat under "confirmations on borrowings"."""
+    md = _auditor(*GIVEN)
+    own = md.split("own borrowings:**")[1].split("**CARO")[0]
+    assert "verify" in own and not any(g in own for g in GIVEN)
+    assert all(g in md.split("loans and investments made by the company")[1] for g in GIVEN)
+
+
+def test_own_borrowing_remarks_survive_a_long_list_of_others():
+    """Only the first six remarks were kept, so asset-record remarks pushed the repayment record out."""
+    own = _auditor(*["The Company has maintained proper records of assets."] * 8, *GIVEN, *OWN).split("own borrowings:**")[1].split("**CARO")[0]
+    assert all(o in own for o in OWN) and "verify" not in own
+
+
+def _group(notes):
+    rep = {"topics": {"group": {"notes": notes, "entities": [
+        {"name": "Assoc Ltd", "relation": "associate", "profit_after_tax": -157.22, "profit_after_tax_cr": -157.22, "unit": "crore"},
+        {"name": "Sub Ltd", "relation": "subsidiary", "profit_after_tax": -9, "profit_after_tax_cr": -9, "turnover_cr": 50, "unit": "crore"}]}}}
+    return cam_v2.build_ctx({"deep": copy.deepcopy(DEEP), "facility": {"type": "term_loan", "amount_inr": 1e7}}, "Co", "", {}, rep, ar.group_structure_from(rep, "Co", 40))
+
+
+def test_associate_losses_say_whose_share_they_are():
+    ctx = _group(["For associate companies the profit/loss figures provided are 'Loss attributable to the Company', not the total."])
+    assert "-157 (group's share)" in cam_v2.entity_table(ctx) and "-9.0 |" in cam_v2.entity_table(ctx)
+    assert "Assoc Ltd (PAT ₹-157 Cr, group's share)" in cam_v2.build_context(ctx)
+    assert "-157 (basis to verify)" in cam_v2.entity_table(_group([]))
+
+
+def test_market_share_is_not_shown_as_share_of_revenue():
+    def t(**s):
+        return cam_v2.segment_table({"ar": {"topics": {"business": {"segments": [{"name": "Scooters", **s}]}}}})
+    got = t(share_pct=34, comment="The segment's share increased to 34% of the industry.")
+    assert "| Scooters | — | — | 34.0% is not a share of the company's revenue" in got
+    assert "| 91.1% |" in t(share_pct=91.1, revenue_cr=4023, comment="Revenue grew 9.8%")
+    assert "| 60.0% |" in t(share_pct=60, comment="Contributes 60% of total revenue")
+    assert "| — | 60.0% share reported; not stated whether of revenue." in t(share_pct=60)

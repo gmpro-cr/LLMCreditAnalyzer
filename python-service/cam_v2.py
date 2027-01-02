@@ -504,17 +504,36 @@ def cost_table(ctx: Dict[str, Any]) -> str:
     return table(["% of sales"] + [_fy(y) for y in yrs], rows)
 
 
+_REVENUE_SHARE = re.compile(r"(?:of|to) (?:the )?(?:company's |total |net |overall |consolidated |standalone )*(?:revenues?|sales|turnover)\b|(?:revenue|sales) (?:share|mix|contribution)", re.I)
+
+
 def segment_table(ctx: Dict[str, Any]) -> str:
     segs = _ar_topic(ctx["ar"], "business").get("segments") or []
-    rows = [[s.get("name") or "—", fa(s.get("revenue_cr")), fp(s.get("share_pct")) if s.get("share_pct") else "—",
-             clip(s.get("comment"), 240)] for s in segs[:12] if s.get("name")]
-    return table(["Segment / business", "Revenue (₹ Cr)", "Share", "Comment"], rows, align_right_from=1)
+    rows = []
+    for s in [x for x in segs[:12] if x.get("name")]:
+        share, note = s.get("share_pct"), s.get("comment")
+        # Reports also print market shares and industry penetration; only a share of the company's own revenue goes in the column.
+        if share and s.get("revenue_cr") is None and not _REVENUE_SHARE.search(note or ""):
+            known = re.search(r"market|industry|penetration", note or "", re.I)
+            note = (f"{fp(share)} is not a share of the company's revenue (market or industry figure). " if known
+                    else f"{fp(share)} share reported; not stated whether of revenue. ") + (note or "")
+            share = None
+        rows.append([s["name"], fa(s.get("revenue_cr")), fp(share) if share else "—", clip(note, 300)])
+    return table(["Segment / business", "Revenue (₹ Cr)", "Share of revenue", "Comment"], rows, align_right_from=1)
 
 
 def counterparties_table(items: List[Dict[str, Any]], kind: str) -> str:
     rows = [[i.get("name") or "—", fp(as_number(i.get("share_pct"))), i.get("years") or "—", i.get("remarks") or "—"]
             for i in items if i.get("name")]
     return table([f"Top {kind}", "Share of total", "Relationship (yrs)", "Remarks"], rows, align_right_from=1)
+
+
+def _pat_basis(ctx: Dict[str, Any], e: Dict[str, Any]) -> str:
+    """Whose profit an associate's or JV's figure is: annual reports usually give only the group's share."""
+    if e.get("relation") not in ("associate", "joint venture") or as_number(e.get("pat_cr")) is None:
+        return ""
+    notes = " ".join(str(n) for n in _ar_topic(ctx["ar"], "group").get("notes") or [])
+    return "group's share" if re.search(r"attributable to the (?:company|group|parent)|share (?:of|in) (?:the )?(?:profit|loss|net)", notes, re.I) else "basis to verify"
 
 
 def entity_table(ctx: Dict[str, Any]) -> str:
@@ -527,7 +546,7 @@ def entity_table(ctx: Dict[str, Any]) -> str:
         rows.append([e.get("name"), col.replace("Subsidiaries — ", "Subsidiary — ").replace("Joint ventures & associates", "JV / associate"),
                      country,
                      fp(e.get("holding_pct"), 2) if e.get("holding_pct") is not None else "—",
-                     fa(e.get("turnover_cr")), fa(e.get("pat_cr")), fa(e.get("net_worth_cr"))])
+                     fa(e.get("turnover_cr")), fa(e.get("pat_cr")) + (f" ({_pat_basis(ctx, e)})" if _pat_basis(ctx, e) else ""), fa(e.get("net_worth_cr"))])
     return table(["Entity", "Type", "Country", "Holding", "Turnover (₹ Cr)", "PAT (₹ Cr)", "Net worth (₹ Cr)"],
                  rows, align_right_from=3)
 
@@ -759,18 +778,36 @@ def rpt_table(ctx: Dict[str, Any]) -> str:
     return table(["Related party", "Relationship", "Nature", "Amount (₹ Cr)"], rows, align_right_from=3)
 
 
+_CARO_GIVEN = re.compile(r"loans?[\w ,]{0,30}\b(?:granted|given|provided)\b|(?:grant(?:ed)?|given|provided)\b[\w ,]{0,20}\bloans?\b|nature of loans|stipulated|"
+                         r"repayments or receipts|investments? made|sections? 185", re.I)
+_CARO_OWN = re.compile(r"default|lenders?\b|borrowings?\b|term loans?\b|short[- ]term (?:funds|basis)|raised (?:any )?(?:loans?|funds|money)", re.I)
+
+
+def _caro_groups(remarks: List[Any]) -> Tuple[List[str], List[str], List[str]]:
+    """(own borrowings, loans and investments the company made, everything else)."""
+    own, given, other = [], [], []
+    for r in map(str, remarks):
+        (given if _CARO_GIVEN.search(r) else own if _CARO_OWN.search(r) else other).append(r)
+    return own, given, other
+
+
 def auditor_md(ctx: Dict[str, Any]) -> str:
     a = _ar_topic(ctx["ar"], "auditor")
     if not a:
         return ""
     lines = [f"**Statutory auditor:** {a.get('auditor') or '—'} · **Opinion:** {(a.get('opinion') or '—').title()}"]
     for label, key in (("Qualifications", "qualifications"), ("Emphasis of matter", "emphasis_of_matter"),
-                       ("Key audit matters", "key_audit_matters"), ("CARO adverse remarks", "caro_observations"),
-                       ("CARO confirmations on borrowings", "caro_confirmations")):
+                       ("Key audit matters", "key_audit_matters"), ("CARO adverse remarks", "caro_observations")):
         vals = a.get(key) or []
         lines.append(f"**{label}:** " + ("None reported." if not vals else ""))
         if vals:
             lines.append(bullets([str(v) for v in vals[:6]]))
+    own, given, other = _caro_groups(a.get("caro_confirmations") or [])
+    lines.append("**CARO — the company's own borrowings:** " + ("" if own else "No confirmation on repayment to lenders was found in the extracted pages; "
+                                                                "verify in the auditor's report."))
+    for label, vals in (("", own), ("**CARO — loans and investments made by the company (not its own borrowings):**", given), ("**CARO — other confirmations:**", other)):
+        if vals:
+            lines += [label] * bool(label) + [bullets(vals[:6])]
     return "\n\n".join(lines)
 
 
@@ -983,10 +1020,11 @@ def build_context(ctx: Dict[str, Any]) -> str:
         ents = g["entities"]
         losses = [e for e in ents if (as_number(e.get("pat_cr")) or 0) < 0]
         big = sorted(ents, key=lambda e: -(as_number(e.get("turnover_cr")) or 0))[:8]
+        pat = lambda e: f"PAT ₹{fa(e.get('pat_cr'))} Cr" + (f", {_pat_basis(ctx, e)}" if _pat_basis(ctx, e) else "")  # noqa: E731
         parts.append(f"GROUP STRUCTURE ({'verified by RM' if g.get('verified') else 'auto-extracted, unverified'}): "
                      f"{len(ents)} entities; promoter holding {g.get('promoter_holding_pct')}%. Largest by turnover: "
-                     + "; ".join(f"{e['name']} ({e.get('holding_pct')}%, turnover ₹{fa(e.get('turnover_cr'))} Cr, PAT ₹{fa(e.get('pat_cr'))} Cr)" for e in big)
-                     + ". Loss-making: " + "; ".join(f"{e['name']} (PAT ₹{fa(e.get('pat_cr'))} Cr)" for e in sorted(losses, key=lambda e: as_number(e.get('pat_cr')) or 0)[:8]))
+                     + "; ".join(f"{e['name']} ({e.get('holding_pct')}%, turnover ₹{fa(e.get('turnover_cr'))} Cr, {pat(e)})" for e in big)
+                     + ". Loss-making: " + "; ".join(f"{e['name']} ({pat(e)})" for e in sorted(losses, key=lambda e: as_number(e.get('pat_cr')) or 0)[:8]))
     sa = standalone_table(ctx)
     if sa:
         parts.append("BORROWER ENTITY STANDALONE:\n" + sa)
@@ -1019,6 +1057,11 @@ RULES = """WRITING RULES (a bank credit committee reads this):
 - Account conduct, CIBIL/CRILC status, defaults and wilful-defaulter status come ONLY from RM INPUTS or from the
   auditor's CARO confirmations (cite them as "per the statutory auditor's CARO report"); otherwise write
   "[RM to provide: ...]". Never state on your own that conduct is satisfactory or that there is no default history.
+  Only the CARO lines on the company's OWN BORROWINGS say how it repays lenders; lines on loans it made describe other
+  parties repaying the company.
+- An associate's or joint venture's profit or loss marked "group's share" is not that entity's own result: say "the group's
+  share of the loss". Where it is marked "basis to verify", say so.
+- Market shares and industry figures: say whether the figure belongs to the borrower or to the industry segment.
 - Zero amounts are "nil" in prose, never "₹0.0 Cr".
 - The current ratio is APPROXIMATE (Screener's classification of current items): describe it as "tight on an
   approximate classification, to be verified from the audited balance sheet" — never as a covenant breach.

@@ -77,7 +77,8 @@ PROMPTS: Dict[str, str] = {
         "\"country\":str|null,\"reporting_currency\":str|null,\"holding_pct\":number|null,\"held_through\":str|null,"
         "\"turnover\":number|null,\"profit_after_tax\":number|null,\"capital_plus_reserves\":number|null,"
         "\"total_assets\":number|null,\"business\":str|null,\"unit\":str|null}],"
-        "\"notes\":[str]}. capital_plus_reserves = share capital + reserves. " + _UNIT_NOTE
+        "\"notes\":[str]}. capital_plus_reserves = share capital + reserves. If the profit given for associates or joint ventures is only "
+        "the share attributable to the company, say so in notes. " + _UNIT_NOTE
     ),
     "ratings": (
         "Extract the company's credit ratings. Return JSON: {\"ratings\":[{\"agency\":str,"
@@ -108,7 +109,7 @@ PROMPTS: Dict[str, str] = {
         "{\"auditor\":str|null (the audit firm, e.g. from 'For XYZ & Co. LLP, Chartered Accountants'),\"opinion\":\"unmodified|qualified|adverse|disclaimer\"|null,"
         "\"qualifications\":[str],\"emphasis_of_matter\":[str],\"key_audit_matters\":[str],"
         "\"caro_observations\":[str],\"caro_confirmations\":[str],\"going_concern_issue\":bool|null}. "
-        "caro_confirmations: the auditor's positive CARO statements on loans, e.g. 'no default in repayment of "
+        "caro_confirmations: first the auditor's positive CARO statements on the company's OWN borrowings (clause ix), e.g. 'no default in repayment of "
         "loans or interest to lenders', 'not declared a wilful defaulter', 'term loans applied for the stated "
         "purpose', 'short-term funds not used for long-term purposes'. "
         "caro_observations: only adverse remarks (delayed statutory dues, defaults, fraud, "
@@ -125,6 +126,7 @@ PROMPTS: Dict[str, str] = {
         "\"unit\":str|null}],\"geography\":[{\"region\":str,\"share_pct\":number|null,\"comment\":str|null}],"
         "\"plants_and_capacity\":[str],\"key_customers\":[str],\"order_book\":str|null,"
         "\"capex_plans\":str|null,\"highlights\":[str],\"risks\":[str],\"outlook\":str|null}. "
+        "share_pct is the segment's share of the COMPANY'S revenue; leave it null for market shares or industry figures (put those in comment). "
         "Use only what the pages state; highlights are concrete facts with numbers. " + _UNIT_NOTE
     ),
     "industry": (
