@@ -156,7 +156,7 @@ def _not_reported_yet(s: str, f: Facts):
         at = [y for y, x in f.series.get(want, {}).get(metric, {}).items() if _same(v, x)] if metric and v >= 10 else []
         if at and year > f.years[-1]:
             yield "growth", f"{_amt(v)} is {_low(metric)} for FY{at[-1]:02d}; FY{year:02d} is not reported yet"
-        elif year in at and re.search(r"\bproject(?:ed|ions?)\b[^₹.;]{0,40}$", s[:m.start()], re.I):
+        elif year in at and re.search(r"\bproject(?:ed|ions?)\b[^₹.;)]{0,40}$", s[:m.start()], re.I):
             yield "growth", f"{_amt(v)} is the reported FY{year:02d} {_low(metric)}, not a projection"
 
 

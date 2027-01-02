@@ -386,3 +386,13 @@ def test_the_combined_stress_named_without_its_numbers():
     for last in ("a combined sales and margin drop", "combined sales and margin shocks"):
         assert _say(f"DSCR falls to {m5:.2f}x under a -5 pp EBITDA margin drop, {both:.2f}x under {last}, and {s15:.2f}x under a -15% sales drop.", ctx) == []
     assert [k for k, _ in _say(f"DSCR falls to {both:.2f}x under a -5 pp EBITDA margin drop.", ctx)] == ["table"]
+
+
+def test_a_projection_beside_the_actual_figure():
+    """Live Krsnaa: "₹1,102 Cr (projected for FY28E) or ₹980 Cr (FY26 actual)" is right; only the first is a projection."""
+    ctx = _table_ctx()
+    f = claims.Facts(ctx)
+    last = f.years[-1]
+    v = f.get(f.main, "net_worth", last)
+    assert v and _say(f"Size relative to the net worth of ₹{v * 1.3:,.0f} Cr (projected for FY{last + 2}E) or ₹{v:,.0f} Cr (FY{last} actual) needs checking.", ctx) == []
+    assert [k for k, _ in _say(f"The projected net worth of ₹{v:,.0f} Cr in FY{last} is adequate.", ctx)] == ["growth"]
