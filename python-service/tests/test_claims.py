@@ -322,3 +322,12 @@ def test_a_list_of_stress_cases_that_ends_with_the_combined_one():
 def test_two_starting_amounts_are_not_a_growth_pair():
     assert run("PAT was a loss of ₹90 Cr, down 131.7% YoY from a profit of ₹284 Cr in Jun 2025 and dropping 138.6% sequentially from ₹233 Cr in Mar 2026.", "interim_performance") == []
     assert run("Debt moved from ₹100 Cr to ₹150 Cr, up 90% from ₹100 Cr.")
+
+
+def test_stress_sizes_written_with_a_decimal():
+    """Live HUL redraft: "15.0%" was not read as 15%, so correct figures were reported."""
+    ctx = _table_ctx()
+    s = _stress(ctx)
+    text = (f"Under a sales drop of 15.0%, the DSCR declines to {s['Sales -15%']:.2f}x, while an EBITDA margin contraction of 5 percentage points lowers the DSCR to {s['EBITDA margin -5 pp']:.2f}x. "
+            f"A rate hike of 200 bps yields a DSCR of {s['Interest rate +200 bps']:.2f}x, and the combined stress of a 10.0% sales drop and 2.0 percentage point margin contraction results in a DSCR of {s['Sales -10% and margin -2 pp']:.2f}x.")
+    assert _say(text, ctx, "facility_assessment") == []

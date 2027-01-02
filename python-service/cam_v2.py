@@ -791,6 +791,14 @@ def _caro_groups(remarks: List[Any]) -> Tuple[List[str], List[str], List[str]]:
     return own, given, other
 
 
+CARO_UNREAD = "Not found in the extracted pages, so neither adverse remarks nor a clean report can be stated; verify in the auditor's report."
+
+
+def _caro_read(a: Dict[str, Any]) -> bool:
+    """Whether the CARO annexure was among the pages read: an empty extract is not a clean report."""
+    return bool(a.get("caro_observations") or a.get("caro_confirmations"))
+
+
 def auditor_md(ctx: Dict[str, Any]) -> str:
     a = _ar_topic(ctx["ar"], "auditor")
     if not a:
@@ -799,12 +807,17 @@ def auditor_md(ctx: Dict[str, Any]) -> str:
     for label, key in (("Qualifications", "qualifications"), ("Emphasis of matter", "emphasis_of_matter"),
                        ("Key audit matters", "key_audit_matters"), ("CARO adverse remarks", "caro_observations")):
         vals = a.get(key) or []
+        if key == "caro_observations" and not _caro_read(a):
+            continue
         lines.append(f"**{label}:** " + ("None reported." if not vals else ""))
         if vals:
             lines.append(bullets([str(v) for v in vals[:6]]))
+    if not _caro_read(a):
+        lines.append(f"**CARO report:** {CARO_UNREAD}")
+        return "\n\n".join(lines)
     own, given, other = _caro_groups(a.get("caro_confirmations") or [])
-    lines.append("**CARO — the company's own borrowings:** " + ("" if own else "No confirmation on repayment to lenders was found in the extracted pages; "
-                                                                "verify in the auditor's report."))
+    lines.append("**CARO — the company's own borrowings:** " + ("" if own else "The pages read do not cover repayment to lenders (a gap in the extract, "
+                                                                "not a finding of the auditor); verify in the auditor's report."))
     for label, vals in (("", own), ("**CARO — loans and investments made by the company (not its own borrowings):**", given), ("**CARO — other confirmations:**", other)):
         if vals:
             lines += [label] * bool(label) + [bullets(vals[:6])]
@@ -826,7 +839,8 @@ def due_diligence_table(ctx: Dict[str, Any]) -> str:
          f"Annual report {fy}: {rating_summary(ar)}" if ratings else ""],
         ["Statutory auditor's opinion", "Done" if aud else "Pending — RM",
          f"{(aud.get('opinion') or '—').title()} opinion; {len(aud.get('key_audit_matters') or [])} key audit matter(s)" if aud else ""],
-        ["CARO adverse remarks", "Done" if aud else "Pending — RM", f"{len(caro)} remark(s) — see Contingent Liabilities section" if aud else ""],
+        ["CARO adverse remarks", "Done" if _caro_read(aud) else "Pending — RM",
+         f"{len(caro)} remark(s) — see Contingent Liabilities section" if _caro_read(aud) else "CARO report not found in the extracted pages" if aud else ""],
         ["Contingent liabilities", "Done" if _ar_topic(ar, "contingent") else "Pending — RM", "Annual report notes" if _ar_topic(ar, "contingent") else ""],
         ["Adverse news / litigation (web)", "Done" if ctx.get("research") else "Pending", "Web research brief — see Key Risks" if ctx.get("research") else ""],
         ["CIBIL / CMR", *pend("cibil_cmr")],
@@ -1171,6 +1185,14 @@ def _parse(raw: str, keys: List[str]) -> Dict[str, str]:
     return out
 
 
+def strip_instructions(text: str, instruction: str) -> str:
+    """Remove the section's own instruction when the model repeats it above its answer."""
+    words = [re.escape(w) for w in re.sub(r"[*#`]", " ", instruction).split()]
+    text = re.sub(r"[*#`\s]*" + r"[*#`\s]+".join(words) + r"[*`]*", "\n\n", text or "", flags=re.I)
+    # Shortened echoes still carry the word limit: "Liquidity analysis (250-380 words): ..."
+    return re.sub(r"(?m)^[^\n.]{0,120}\(\d{2,3}\s?[-\u2013]\s?\d{2,3} words\b[^\n]*$", "", text).strip()
+
+
 def _draft(llm, context: str, company: str, keys: List[str], prompts: Dict[str, str] = PROMPTS, rules: str = RULES) -> Dict[str, str]:
     spec = "\n".join(f"{_DELIM}{k}###\n{prompts[k]}" for k in keys)
     prompt = (f"{context}\n\n---\nYou are a senior credit analyst at an Indian bank writing the Credit Appraisal "
@@ -1182,7 +1204,7 @@ def _draft(llm, context: str, company: str, keys: List[str], prompts: Dict[str, 
         single = _parse(llm(f"{context}\n\n---\nWrite only this section for \"{company}\":\n{_DELIM}{k}###\n"
                             f"{prompts[k]}\n\n{rules}"), [k])
         out.update(single)
-    return out
+    return {k: strip_instructions(v, prompts[k]) for k, v in out.items()}
 
 
 # ── assembly ─────────────────────────────────────────────────────────────────

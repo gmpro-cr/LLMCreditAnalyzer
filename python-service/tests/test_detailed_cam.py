@@ -244,3 +244,27 @@ def test_market_share_is_not_shown_as_share_of_revenue():
     assert "| 91.1% |" in t(share_pct=91.1, revenue_cr=4023, comment="Revenue grew 9.8%")
     assert "| 60.0% |" in t(share_pct=60, comment="Contributes 60% of total revenue")
     assert "| — | 60.0% share reported; not stated whether of revenue." in t(share_pct=60)
+
+
+def test_unread_caro_report_is_not_called_clean():
+    """HUL and Tanla: the CARO annexure was not among the pages read, yet the memo said "None reported"."""
+    rep = {"topics": {"auditor": {"auditor": "X & Co", "opinion": "unmodified", "caro_observations": [], "caro_confirmations": []}}}
+    ctx = cam_v2.build_ctx({"deep": copy.deepcopy(DEEP), "facility": {"type": "term_loan", "amount_inr": 1e7}}, "Co", "", {}, rep, {})
+    md = cam_v2.auditor_md(ctx)
+    assert "**CARO report:** Not found in the extracted pages" in md and "CARO adverse remarks:** None" not in md and "own borrowings" not in md
+    row = next(l for l in cam_v2.due_diligence_table(ctx).split("\n") if "CARO" in l)
+    assert "Pending" in row
+    ctx["ar"]["topics"]["auditor"]["caro_confirmations"] = OWN
+    assert "**CARO adverse remarks:** None reported." in cam_v2.auditor_md(ctx)
+    assert "Done" in next(l for l in cam_v2.due_diligence_table(ctx).split("\n") if "CARO" in l)
+
+
+@pytest.mark.parametrize("lead", ["", "**", "## "])
+def test_instructions_echoed_by_the_model_are_removed(lead):
+    """Live HUL redraft printed "Leverage, debt profile & debt servicing (300-420 words): debt composition ..."."""
+    for key in ("leverage_debt", "working_capital_analysis"):
+        said = f"{lead}{cam_v2.PROMPTS[key]}\n\n**Leverage** is 0.10x. Debt fell."
+        got = cam_v2.strip_instructions(said, cam_v2.PROMPTS[key])
+        assert got == "**Leverage** is 0.10x. Debt fell.", got
+    plain = "Sales grew (volume up 5-7 per cent): a good year.\n\nThe filing runs to 300 words."
+    assert cam_v2.strip_instructions(plain, cam_v2.PROMPTS["leverage_debt"]) == plain
