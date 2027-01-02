@@ -1077,8 +1077,10 @@ RULES = """WRITING RULES (a bank credit committee reads this):
   share of the loss". Where it is marked "basis to verify", say so.
 - Market shares and industry figures: say whether the figure belongs to the borrower or to the industry segment.
 - Zero amounts are "nil" in prose, never "₹0.0 Cr".
-- The current ratio is APPROXIMATE (Screener's classification of current items): describe it as "tight on an
-  approximate classification, to be verified from the audited balance sheet" — never as a covenant breach.
+- The current ratio is APPROXIMATE (Screener's classification of current items): say "on an approximate classification, to
+  be verified from the audited balance sheet" — never a covenant breach. Call it tight only when it is below 1.33x.
+- The accounts come from Screener.in and are not verified or audited here: never call them verified.
+- Quote a PAT that includes an exceptional item or unusual other income together with that item, above all as a strength.
 - Annual-report notes are often in ₹ million: convert to ₹ crore (divide by 10) before quoting.
 - Growth figures: YoY compares with the immediately previous year in the spread; quote that year's figure.
 - Say "standalone" or "consolidated" whenever the two appear in one section, and never pair an amount on one basis with a
@@ -1427,7 +1429,7 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
 
     def tidy(text: str) -> str:
         text = scrub_assurances(strip_rupee_restatements(to_crore_text(text)),
-                                bool(_rm(ctx["rm"], "conduct", "account_conduct"))).replace("₹-", "-₹").replace("₹Nil Cr", "Nil")
+                                bool(_rm(ctx["rm"], "conduct", "account_conduct"))).replace("![RM", "[RM").replace("₹-", "-₹").replace("₹Nil Cr", "Nil")
         return re.sub(r"`(\[RM to provide[^`\]]*\])`", r"\1", text)  # models quote it as code
 
     # Tidied before the checks: they must read the text the memo will show. A loan written in lakhs was

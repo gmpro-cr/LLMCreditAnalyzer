@@ -331,3 +331,48 @@ def test_stress_sizes_written_with_a_decimal():
     text = (f"Under a sales drop of 15.0%, the DSCR declines to {s['Sales -15%']:.2f}x, while an EBITDA margin contraction of 5 percentage points lowers the DSCR to {s['EBITDA margin -5 pp']:.2f}x. "
             f"A rate hike of 200 bps yields a DSCR of {s['Interest rate +200 bps']:.2f}x, and the combined stress of a 10.0% sales drop and 2.0 percentage point margin contraction results in a DSCR of {s['Sales -10% and margin -2 pp']:.2f}x.")
     assert _say(text, ctx, "facility_assessment") == []
+
+
+def test_reported_figure_given_to_a_later_year():
+    """Live Krsnaa redraft: "₹87.0 Cr in FY27" was FY25's operating cash flow; live HUL called FY26's "projected"."""
+    ctx = _table_ctx(operating_cf=[128, 76, 24, 87, 143])
+    f = claims.Facts(ctx)
+    last, v, was = f.years[-1], f.get(f.main, "cfo", f.years[-1]), f.get(f.main, "cfo", f.years[-2])
+    assert v and was and v != was
+    got = _say(f"Operating cash flows were ₹{was:,.1f} Cr in FY{last + 1} and ₹{v:,.1f} Cr in FY{last}.", ctx)
+    assert got == [("growth", f"{claims._amt(was)} is operating cash flow for FY{last - 1}; FY{last + 1} is not reported yet")]
+    assert [k for k, _ in _say(f"It is backed by a projected operating cash flow of ₹{v:,.1f} Cr in FY{last}.", ctx)] == ["growth"]
+    assert _say(f"Operating cash flow was ₹{was:,.1f} Cr in FY{last - 1} and ₹{v:,.1f} Cr in FY{last}.", ctx) == []
+
+
+def test_amount_given_to_the_wrong_quarter():
+    """Live HUL: December's ₹4,048 Cr of other income was placed in March 2026."""
+    ctx = _table_ctx()
+    ctx["deep"]["quarters"] = {"periods": ["Dec 2025", "Mar 2026", "Jun 2026"],
+                               "rows": {"sales": [16441, 16351, 17341], "other_income": [4048, 503, 113], "pat": [6603, 2994, 2680]}}
+    assert _say("Other income was ₹4,048 Cr in March 2026.", ctx, "interim_performance") == [("growth", "₹4,048 Cr is a Dec 2025 figure, not Mar 2026")]
+    for ok in ("Other income was ₹4,048 Cr in Dec 2025 and ₹503 Cr in Mar 2026.", "PAT of ₹2,680 Cr compares with ₹2,994 Cr in Mar 2026.",
+               "Segment revenue was ₹5,100 Cr in Mar 2026."):
+        assert _say(ok, ctx, "interim_performance") == []
+
+
+def test_tenor_and_tight_current_ratio():
+    """Live Krsnaa: a 12-month facility given a 10-month tenor, and 2.51x called tight."""
+    ctx = _table_ctx()
+    ctx["cma"]["facility"] = {**ctx["cma"]["facility"], "is_wc": True}
+    ctx["ratios"] = {**ctx["ratios"], "current_ratio": 2.51}
+    assert _say("The facility has a 10-month tenor.", ctx) == [("table", "The facility table shows 12 months, not 10 months")]
+    assert _say("The facility has a 12-month tenor.", ctx) == [] == _say("It carries a 1-year tenor.", ctx)
+    assert _say("Maintains a tight current ratio of 2.51x.", ctx) == [("table", "The current ratio of 2.51x is above the 1.33x norm, not tight")]
+    ctx["ratios"]["current_ratio"] = 0.58
+    assert _say("The tight current ratio of 0.58x is structural.", ctx) == []
+    ctx["cma"]["facility"] = {**ctx["cma"]["facility"], "is_wc": False, "tenor_years": 5}
+    assert _say("An indicative tenor of 5 years applies.", ctx) == []
+    assert _say("An indicative tenor of 7 years applies.", ctx) == [("table", "The facility table shows 5 years, not 7 years")]
+
+
+def test_growth_that_only_equals_the_median():
+    """Live HUL: "9.8% YoY ... outpaces the peer median of 9.8%"."""
+    ctx = _table_ctx()
+    assert [i for _k, i in _say("On a standalone basis growth of 9.8% YoY in the latest quarter outpaces the peer median of 9.8%.", ctx, "peer_comparison")] == ["9.8% only equals the median of 9.8%"]
+    assert _say("On a standalone basis growth of 9.8% outpaces the peer median of 7.1%.", ctx, "peer_comparison") == []

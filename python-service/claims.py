@@ -81,6 +81,8 @@ class Facts:
                                          for k, src in names.items()}
         q = deep.get("quarters") or {}
         self.opm = {str(p)[:3].lower() + str(p)[-4:]: v for p, v in zip(q.get("periods") or [], (q.get("rows") or {}).get("opm_pct") or []) if v is not None}
+        self.quarters = {str(p)[:3].lower() + str(p)[-4:]: [r[i] for r in (q.get("rows") or {}).values() if isinstance(r, list) and i < len(r) and r[i] is not None]
+                         for i, p in enumerate(q.get("periods") or [])}
         self.last_q = str((q.get("periods") or [""])[-1])
         self.points = " ".join(str(p) for p in ctx.get("key_points") or [])
         self.gone = {int(y[2:]) for y in missing_years(self.act)}
@@ -144,6 +146,29 @@ def _basis_and_year(s: str, f: Facts):
             at = [y for y, x in f.series.get(want, {}).get(metric, {}).items() if _same(v, x)]
             if at:
                 yield "growth", f"{_amt(v)} is {_low(metric)} for FY{at[0]:02d}; FY{year:02d} is {_amt(here)}"
+
+
+def _not_reported_yet(s: str, f: Facts):
+    """"₹87 Cr in FY27" when that is a reported year's figure, and reported figures called projected."""
+    for m in re.finditer(_AMT + r"[\s,(]*(?:(?:in|for|during)\s+)?" + _FY, s, re.I):
+        metric, v, year = _metric_at(s, m.start()), _n(m.group(1)), int(m.group(2))
+        want = _basis_at(s, m.start()) or f.main
+        at = [y for y, x in f.series.get(want, {}).get(metric, {}).items() if _same(v, x)] if metric and v >= 10 else []
+        if at and year > f.years[-1]:
+            yield "growth", f"{_amt(v)} is {_low(metric)} for FY{at[-1]:02d}; FY{year:02d} is not reported yet"
+        elif year in at and re.search(r"\bproject(?:ed|ions?)\b[^₹.;]{0,40}$", s[:m.start()], re.I):
+            yield "growth", f"{_amt(v)} is the reported FY{year:02d} {_low(metric)}, not a projection"
+
+
+def _quarter_amounts(s: str, f: Facts):
+    """"₹4,048 Cr in Mar 2026" when that is another quarter's figure and not any of March's."""
+    for m in re.finditer(_AMT + rf"\s*\(?(?:in|for)\s+(?:the\s+)?(?:quarter\s+(?:of|ended|ending)\s+)?{_MON}", s, re.I):
+        v, q = _n(m.group(1)), m.group(2).lower() + m.group(3)
+        if v < 100 or q not in f.quarters or any(_same(v, x) for x in f.quarters[q]):
+            continue
+        at = [k for k, xs in f.quarters.items() if any(_same(v, x) for x in xs)]
+        if len(at) == 1:
+            yield "growth", f"{_amt(v)} is a {at[0][:3].title()} {at[0][3:]} figure, not {m.group(2).title()} {m.group(3)}"
 
 
 def _rates(s: str, f: Facts):
@@ -245,6 +270,10 @@ def _direction(s: str, f: Facts):
 
 def _comparisons(s: str):
     """"ROCE of 12.7% ... ahead of Nephrocare (15.3%)"."""
+    for m in re.finditer(rf"{_PCT}[^%.;]{{0,60}}?\b(?:outpac\w+|exceed\w*|outperform\w*|ahead of|above|higher than)\b[^%.;]{{0,30}}?\bmedian\b[^%.;]{{0,12}}?{_PCT}", s, re.I):
+        mine, mid = float(m.group(1)), float(m.group(2))
+        if mine <= mid:
+            yield "direction", f"{mine:.1f}% {'only equals' if mine == mid else 'is lower than'} the median of {mid:.1f}%"
     own = re.search(r"(?:\bof|\bat|\bis)\s+(?:a\s+)?" + _PCT, s)
     marks = list(re.finditer(r"(?P<up>ahead of|outperform\w*|exceed\w*|surpass(?:es|ing)|higher than)|(?P<down>trail\w*|behind|below|lower than)", s, re.I))
     for i, m in enumerate(marks):
@@ -360,6 +389,20 @@ def _ratio_years(s: str, ctx: Dict[str, Any]):
             yield "table", f"{v:.2f}x is {label} for FY{other[0]:02d}; FY{year:02d} is {by[year]:.2f}x"
 
 
+def _terms(s: str, ctx: Dict[str, Any]):
+    """The proposed facility's tenor, and a current ratio called tight when it meets the norm."""
+    fac = ctx["cma"].get("facility") or {}
+    months = 12 if fac.get("is_wc") else round((as_number(fac.get("tenor_years")) or 0) * 12)
+    for m in re.finditer(r"\b(\d{1,3})[\s-]*(month|year)s?[\s-]+(?:indicative\s+)?tenor\b|\btenor (?:of|is) (\d{1,3})[\s-]*(month|year)s?\b", s, re.I):
+        n, unit = int(m.group(1) or m.group(3)), (m.group(2) or m.group(4)).lower()
+        if months and n * (12 if unit == "year" else 1) != months and not re.search(r"existing|outstanding|residual", s, re.I):
+            yield "table", f"The facility table shows {months if months < 24 else months // 12} {'months' if months < 24 else 'years'}, not {n} {unit}s"
+    v = as_number(ctx["ratios"].get("current_ratio"))
+    norm = next((lim for k, _l, _o, lim, _u in TESTED if k == "current_ratio"), None)
+    if v is not None and norm and v >= norm and re.search(r"\btight\b[^.;]{0,25}\bcurrent ratio\b|\bcurrent ratio\b[^.;]{0,60}\btight\b", s.replace(f"{v:.2f}", ""), re.I) and not re.search(r"\bnot tight\b", s, re.I):
+        yield "table", f"The current ratio of {v:.2f}x is above the {norm:.2f}x norm, not tight"
+
+
 _MONEY = r"₹\s?([\d,]+(?:\.\d+)?)\s*(Cr\b|crores?\b|lakhs?\b)(?!\s*(?:crores?|Cr)\b)"
 
 
@@ -410,7 +453,8 @@ def check(prose: Dict[str, str], ctx: Dict[str, Any]) -> List[Dict[str, str]]:
             if f.years:
                 rules += [_comparisons(s)] if key in _OTHERS else [
                     _basis_and_year(s, f), _rates(s, f), _across_gap(s, f), _direction(s, f),
-                    _covenants(s, text, ctx), _thresholds(s), _stress(s, ctx), _ratio_years(s, ctx)]
+                    _covenants(s, text, ctx), _thresholds(s), _stress(s, ctx), _ratio_years(s, ctx),
+                    _not_reported_yet(s, f), _quarter_amounts(s, f), _terms(s, ctx)]
             for kind, issue in (x for r in rules for x in r):
                 if issue not in said:
                     said.add(issue)
