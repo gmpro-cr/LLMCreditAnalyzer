@@ -112,7 +112,7 @@ def fd(v) -> str:
     return "—" if n is None else f"{n:.0f}"
 
 
-_MILLION = re.compile(r"(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*(million|mn|lakhs?)\b", re.I)
+_MILLION = re.compile(r"(?:₹|Rs\.?|INR)\s?([\d,]+(?:\.\d+)?)\s*(million|mn|lakhs?)\b(?!\s*(?:crores?|cr)\b)", re.I)
 
 
 def to_crore_text(text: str) -> str:
@@ -635,7 +635,7 @@ def covenant_test_table(ctx: Dict[str, Any]) -> str:
     rv = ctx["ratios"]
     last = (ctx["cma"].get("actuals") or [{}])[-1]
     rows = []
-    for key, label, op, thr, unit in COVENANTS + [("debt_ebitda", "Total Debt / EBITDA", "<=", 3.50, "x")]:
+    for key, label, op, thr, unit in claims.TESTED:
         v = as_number(rv.get(key))
         base = {"tol_tnw": ("net_worth", "Negative net worth"), "debt_equity": ("net_worth", "Negative net worth"),
                 "debt_ebitda": ("ebitda", "Negative EBITDA")}.get(key)
@@ -1352,20 +1352,27 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
                                                                           "facility_assessment", "risk_summary", "recommendation"))
         prose.update(_draft(llm, context + "\n\n--- SECTION DRAFTS ---\n" + digest, company, ["executive_summary"], *style))
 
-    prose = {k: decision_mod.strip_verdicts(v) for k, v in prose.items()}
+    def tidy(text: str) -> str:
+        text = scrub_assurances(strip_rupee_restatements(to_crore_text(text)),
+                                bool(_rm(ctx["rm"], "conduct", "account_conduct"))).replace("₹-", "-₹").replace("₹Nil Cr", "Nil")
+        return re.sub(r"`(\[RM to provide[^`\]]*\])`", r"\1", text)  # models quote it as code
+
+    # Tidied before the checks: they must read the text the memo will show. A loan written in lakhs was
+    # converted to crore afterwards, and so never tested.
+    prose = {k: tidy(decision_mod.strip_verdicts(v)) for k, v in prose.items()}
     composed = compose(ctx, prose)
-    evidence = context + "\n" + "\n".join(compose(ctx, {}).values())  # everything shown or given, minus the prose
+    evidence = context + "\n" + to_crore_text(context) + "\n" + "\n".join(compose(ctx, {}).values())  # everything shown or given, minus the prose
     fac_cr = ctx["cma"]["facility"]["amount_cr"]
     last = (ctx["cma"].get("actuals") or [{}])[-1]
     # Matched as specific amounts: tracing alone would pass a mis-scaled "₹100 Cr" on any "100" in the data.
-    known = [abs(v) for v in [*(ctx["cma"].get("mpbf") or {}).values(), *(last.get(k) for k in ("total_debt", "st_debt", "term_debt", "net_worth", "sales", "pat"))]
+    known = [abs(v) for v in [*(ctx["cma"].get("mpbf") or {}).values(), *(last.get(k) for k in ("total_debt", "st_debt", "term_debt", "net_worth", "sales", "pat")),
+             *(r.get(k) for r in [ctx["cma"].get("projections", {}).get("assumptions") or {}, *((ctx["cma"].get("projections") or {}).get("rows") or [])]
+               for k in ("existing_principal_pa_cr", "cash_accruals", "total_debt", "term_debt"))]
              if isinstance(v, (int, float))]
     out: Dict[str, Any] = {}
     keys = [k for k, _t, _u in SECTIONS if not only_keys or k in only_keys]
     for k in keys:
-        content = scrub_assurances(strip_rupee_restatements(composed.get(k, "")),
-                                   bool(_rm(ctx["rm"], "conduct", "account_conduct"))).replace("₹-", "-₹").replace("₹Nil Cr", "Nil")
-        content = re.sub(r"`(\[RM to provide[^`\]]*\])`", r"\1", content)  # models quote it as code
+        content = tidy(composed.get(k, ""))
         conf, reason = CONFIDENCE.get(k, ("medium", ""))
         uses_llm = next((u for kk, _t, u in SECTIONS if kk == k), False)
         if uses_llm and llm and not prose.get(k):
@@ -1382,7 +1389,8 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
         fc = grounding.check({k: prose.get(k, "")}, evidence) if uses_llm else {"checked": 0, "traced": 0, "untraced": []}
         fc["claims"] = claims.check({k: prose.get(k, "")}, ctx) if uses_llm else []
         listed = {i["figure"] for i in fc["untraced"]}
-        for i in issues:
+        loan_claimed = any(c["kind"] == "amount" for c in fc["claims"])
+        for i in [] if loan_claimed else issues:
             fig = f"₹{i['stated_cr']:,.2f} Cr"
             if any(abs(i["stated_cr"] - v) <= max(0.5, 0.005 * v) for v in known) or fig in listed:
                 continue  # MPBF headroom, existing borrowings: real figures, not a mis-scaled facility
@@ -1390,8 +1398,9 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
         out[k] = {"content": content, "title": TITLES[k], "ai_generated": uses_llm, "confidence": conf,
                   "confidence_reason": reason, "drafted": bool(prose.get(k)) or not uses_llm, "figure_check": fc}
     if not only_keys:
-        # Peer and industry text quote other companies' ratios (e.g. a peer's ROCE).
-        combined = "\n".join(v for k, v in prose.items() if k not in ("peer_comparison", "industry_analysis"))
+        # Peer and industry text quote other companies' ratios (e.g. a peer's ROCE), and the interim
+        # section quotes a quarter's margin: neither is the full-year figure this compares with.
+        combined = "\n".join(v for k, v in prose.items() if k not in ("peer_comparison", "industry_analysis", "interim_performance"))
         mism = audit_memo_figures(combined, ctx["ratios"], _alternates(ctx["cma"]))
         out["_risk_flags"] = ctx["flags"]
         out["_credit_rating"] = ctx.get("scorecard") or {}

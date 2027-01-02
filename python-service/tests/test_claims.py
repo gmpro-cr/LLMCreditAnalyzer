@@ -165,3 +165,143 @@ def test_turned_positive_across_a_missing_year():
     got = claims.check({"financial_analysis": "PAT turning positive at ₹157 Cr in FY25 and rising to ₹184 Cr in FY26."}, ctx)
     assert [c["issue"] for c in got] == ["PAT was already positive in FY23 (₹112 Cr)"]
     assert claims.check({"financial_analysis": "PAT turned positive at ₹29 Cr in FY22."}, ctx) == []
+
+
+# ── commentary against the memo's own tables ─────────────────────────────────
+
+def _table_ctx(**rows):
+    d = copy.deepcopy(DEEP)
+    d["rows"].update(rows)
+    return cam_v2.build_ctx({"deep": d, "facility": FAC}, "Co", "", {}, {}, {})
+
+
+def _say(text, ctx, section="leverage_debt"):
+    return [(c["kind"], c["issue"]) for c in claims.check({section: text}, ctx)]
+
+
+@pytest.fixture
+def tight():
+    """Current ratio below 1.33x, everything else complied (Bharat Forge)."""
+    ctx = _ctx()
+    ctx["ratios"] = {"tol_tnw": 1.32, "debt_equity": 0.76, "dscr": 2.9, "interest_coverage": 9.0, "current_ratio": 1.05, "debt_ebitda": 2.51}
+    return ctx
+
+
+@pytest.mark.parametrize("text", [
+    "All financial covenants are comfortably met, and accruals ensure debt servicing.",
+    "The company maintains rigorous adherence to all financial covenants.",
+    "Existing debt cushions comply with all standard financial covenants.",
+])
+def test_all_covenants_met_is_checked_against_the_table(tight, text):
+    assert _say(text, tight) == [("table", "Not all are met: Current Ratio is 1.05x against a minimum of 1.33x")]
+    tight["ratios"]["current_ratio"] = 1.5
+    assert _say(text, tight) == []
+
+
+@pytest.mark.parametrize("text", [
+    "All standard covenants are met except one. The current ratio of 1.05x is below the 1.33x benchmark.",
+    "Obtain confirmation of compliance with all existing bank covenants.",
+    "Total debt/EBITDA of 2.51x and TOL/TNW of 1.32x comply with standard covenants.",
+])
+def test_disclosed_or_partial_covenant_statements_pass(tight, text):
+    assert _say(text, tight) == []
+
+
+@pytest.mark.parametrize("text,bad", [
+    ("The current ratio of 1.05x comfortably exceeds the covenant of 1.33x.", True),
+    ("TOL/TNW of 3.20x remains within the 3.00x ceiling.", True),
+    ("The current ratio of 1.05x is below the 1.33x benchmark.", False),
+    ("Debt/EBITDA of 2.52x and TOL/TNW of 0.86x are within limits of 3.50x and 3.00x respectively.", False),
+    ("DSCR of 2.59x is resilient, dropping no lower than 2.40x under stress.", False),
+    ("DSCR of 2.90x does not fall below 1.25x.", False),
+    ("Interest coverage of 10.81x in FY26 stays resilient even under a +200 bps test at 9.85x.", False),
+])
+def test_threshold_arithmetic(tight, text, bad):
+    assert bool([c for c in _say(text, tight) if c[0] == "table"]) is bad
+
+
+def _stress(ctx):
+    return {s["scenario"]: s["dscr"] for s in ctx["cma"]["sensitivity"]}
+
+
+def test_stress_case_must_quote_its_own_row():
+    ctx = _table_ctx()
+    s = _stress(ctx)
+    both, rate, worst = s["Sales -10% and margin -2 pp"], s["Interest rate +200 bps"], min(s.values())
+    assert len({both, rate, worst}) == 3
+    got = _say(f"DSCR stays at {rate:.2f}x under combined sales -10% and margin -2 pp.", ctx)
+    assert got == [("table", f"{rate:.2f}x is the DSCR for interest rate +200 bps; sales -10% and margin -2 pp gives {both:.2f}x")]
+    assert _say(f"Under a 10% decline in sales and a 2 percentage point margin contraction the DSCR is {both:.2f}x.", ctx) == []
+    assert _say(f"A 200 bps rate rise gives a DSCR of {rate:.2f}x.", ctx) == []
+    got = _say(f"Even in the most severe combined scenario of a 10% sales decline and a 2 pp margin contraction, the DSCR is {both:.2f}x.", ctx)
+    assert len(got) == 1 and f"{worst:.2f}x" in got[0][1]
+
+
+def test_ratio_quoted_for_the_wrong_year():
+    ctx = _ctx()
+    by = {claims._year(a["year"]): a["debt_ebitda"] for a in ctx["cma"]["actuals"]}
+    assert by[25] != by[26]
+    assert _say(f"Total debt/EBITDA stood at {by[25]:.2f}x in FY26.", ctx) == [
+        ("table", f"{by[25]:.2f}x is total debt/EBITDA for FY25; FY26 is {by[26]:.2f}x")]
+    assert _say(f"Total debt/EBITDA moved from {by[25]:.2f}x in FY25 to {by[26]:.2f}x in FY26.", ctx) == []
+    assert _say(f"Total debt/EBITDA is low and total debt/TNW was {by[25]:.2f}x in FY26.", ctx) == []
+
+
+# ── units and the loan amount ────────────────────────────────────────────────
+
+def _loan(cr):
+    return cam_v2.build_ctx({"deep": {}, "facility": {"type": "term_loan", "amount_inr": cr * 1e7}}, "Co", "", {}, {}, {})
+
+
+@pytest.mark.parametrize("text,cr,bad", [
+    ("It is proposed to extend a term loan facility of ₹1,00,000 Cr.", 1, True),
+    ("The proposed term loan of ₹25 Cr is for capex.", 250, True),
+    ("The proposed term loan of ₹250.00 Cr is for capex.", 250, False),
+    ("The proposed term loan of ₹50 lakh is for capex.", 0.5, False),
+    ("The proposed facility takes total debt to ₹675 Cr.", 1, False),
+    ("It is proposed to renew existing limits of ₹400 Cr.", 250, False),
+    ("The proposed term loan is repaid ₹50 Cr per annum.", 250, False),
+])
+def test_loan_amount_matches_the_case_even_without_accounts(text, cr, bad):
+    assert bool(_say(text, _loan(cr), "proposed_structure")) is bad
+
+
+def test_two_amounts_for_one_figure_and_garbled_units():
+    ctx = _loan(1)
+    assert _say("Exposure is ₹1,000 Cr (equivalent to ₹100 Cr).", ctx)[0][0] == "amount"
+    assert _say("A fine of ₹50 lakh (₹0.5 Cr) was paid.", ctx) == []
+    assert _say("The Budget set aside ₹0.12 Cr crore for capex.", ctx)[0][0] == "amount"
+
+
+def test_lakh_crore_is_not_converted():
+    assert cam_v2.to_crore_text("the ₹111 lakh crore pipeline") == "the ₹111 lakh crore pipeline"
+    assert cam_v2.to_crore_text("₹4,500 lakhs") == "₹45.0 Cr"
+
+
+def _generate(say, fac=FAC, deep=None):
+    def llm(p):
+        out = _fake_llm(p)
+        for k, v in say.items():
+            out = out.replace(f"Commentary for {k}.", v)
+        return out
+    return cam_v2.generate({"deep": deep or copy.deepcopy(DEEP), "facility": fac}, "Co", "", {}, {}, {}, llm=llm)
+
+
+def test_loan_written_in_lakhs_is_caught_as_it_appears_in_the_memo():
+    """Lakhs were converted after the checks ran, so this amount was never tested."""
+    out = _generate({"proposed_structure": "The proposed term loan of ₹1,00,00,000 Lakhs is for capex."})
+    got = out["_summary"]["figure_check"]["claims"]
+    assert [c["kind"] for c in got] == ["amount"] and got[0]["excerpt"] in out["proposed_structure"]["content"].replace("**", "")
+
+
+def test_yearly_repayment_and_quarter_margin_are_not_false_alarms():
+    d = copy.deepcopy(DEEP)
+    d["rows"]["lt_borrowings"] = [None, 120, 94, 232, 495]  # with leases, ₹101 Cr a year over 5 years
+    fac = {"type": "term_loan", "amount_inr": 1e7}
+    a = cma.build(d, fac)["projections"]["assumptions"]["existing_principal_pa_cr"]
+    assert a == 101.0
+    out = _generate({"leverage_debt": f"Accruals give a buffer against annual term repayments of ₹{a:,.1f} Cr plus proposed facility obligations.",
+                     "interim_performance": "EBITDA for Jun 2026 came with an EBITDA margin of 3.0%."}, fac, d)
+    fc = out["_summary"]["figure_check"]
+    assert not [u for u in fc["untraced"] if u["section"] == "leverage_debt" and "₹" in u["figure"]]
+    assert not [m for m in fc["mismatched"] if m["ratio"] == "EBITDA MARGIN"]

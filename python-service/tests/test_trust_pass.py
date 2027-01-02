@@ -201,7 +201,10 @@ def test_misscaled_facility_is_reported_even_if_the_number_occurs_elsewhere():
     llm = lambda p: _fake_llm(p).replace("Commentary for facility_assessment.", "The proposed facility of ₹100 Cr is modest.")  # noqa: E731
     fac = {"type": "term_loan", "amount_inr": 10_000_000}
     out = cam_v2.generate({"deep": DEEP, "facility": fac}, "Co", "", {}, {}, {}, llm=llm)
-    assert any(i["figure"].startswith("₹100") for i in out["_summary"]["figure_check"]["untraced"])
+    # Reported once, with the claims: that line also says what the case is for.
+    fc = out["_summary"]["figure_check"]
+    assert [c["issue"] for c in fc["claims"]] == ["The case is for ₹1 Cr, not ₹100 Cr"]
+    assert not any(i["figure"].startswith("₹100") for i in fc["untraced"])
 
 
 def test_partial_redraft_returns_its_own_figure_check():

@@ -237,8 +237,8 @@ export interface CamSummary {
     checked: number;
     untraced: { section: string; figure: string; excerpt: string }[];
     mismatched?: { ratio: string; stated: number; computed: number }[];
-    /** Statements whose figures exist but are used wrongly: mixed basis, wrong growth rate, wrong direction. */
-    claims?: { section: string; kind: "basis" | "growth" | "direction"; excerpt: string; issue: string }[];
+    /** Statements whose figures exist but are used wrongly: mixed basis, wrong growth rate, wrong direction, or at odds with the memo's own tables or loan amount. */
+    claims?: { section: string; kind: "basis" | "growth" | "direction" | "table" | "amount"; excerpt: string; issue: string }[];
   };
   /** Sections the last run could not draft (AI provider busy); cleared as they are redrafted. */
   failed_sections?: string[];

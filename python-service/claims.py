@@ -1,9 +1,11 @@
 """Check what the commentary SAYS about its figures, where grounding.py checks that they exist.
 
-Three families, each from errors read in saved memos whose figures were all real:
+Each family comes from errors read in saved memos, most of whose figures were real:
 - basis:     a standalone figure presented as consolidated, or the reverse
 - growth:    a rate or amount tied to the wrong year or period
 - direction: "turned positive", "recovery to", "steady reduction", "ahead of" against the series
+- table:     covenant, stress-case and ratio statements that disagree with the memo's own tables
+- amount:    a loan amount that is not the case's, or one figure given in two scales
 
 Built for precision: a claim is reported only when the accounts contradict it. Silence is not proof
 that a sentence is right, so the UI must not say so. No LLM, no I/O.
@@ -11,7 +13,9 @@ that a sentence is right, so the UI must not say so. No LLM, no I/O.
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from cam_tables import COVENANTS, _inr
 from cma import missing_years
+from finance_utils import as_number
 
 _AMT = r"-?₹\s?-?([\d,]+(?:\.\d+)?)\s*(?:Cr\b|crores?\b)"
 _FY = r"FY\s?(?:20)?(\d{2})(?!\d|\s?E)"
@@ -251,6 +255,132 @@ def _comparisons(s: str):
                 yield "direction", f"{mine:.1f}% is {'lower' if mine < float(pct) else 'higher'} than {name.strip()} at {pct}%"
 
 
+# The covenants tested in the leverage section. Total debt/EBITDA is a bank norm, not in the standard set.
+TESTED = COVENANTS + [("debt_ebitda", "Total Debt / EBITDA", "<=", 3.50, "x")]
+_X = r"(\d[\d,]*\.\d+)x"
+_RATIOS = [  # (year-series key, label, pattern); the longer names come first
+    (None, "", r"term[- ]debt\s*(?:/|-?to-?)\s*EBITDA"),
+    ("debt_ebitda", "total debt/EBITDA", r"(?:total )?debt\s*(?:/|[- ]to[- ])\s*EBITDA"),
+    ("tol_tnw", "TOL/TNW", r"TOL\s*(?:/|[- ]to[- ])\s*TNW|total outside liabilities"),
+    ("debt_equity", "debt/equity", r"(?:total )?debt\s*(?:/|[- ]to[- ])\s*(?:equity|TNW|(?:tangible )?net worth)"),
+    ("icr", "interest coverage", r"interest cover(?:age)?|\bICR\b"),
+    ("current_ratio", "current ratio", r"current ratio"),
+    ("dscr", "DSCR", r"\bDSCRs?\b|debt[- ]service coverage(?: ratio)?"),
+]
+_RATIO = re.compile("|".join(f"(?P<r{i}>{rx})" for i, (_k, _l, rx) in enumerate(_RATIOS)), re.I)
+
+
+def _ratio_at(s: str, pos: int) -> Tuple[Optional[str], str]:
+    found: Tuple[Optional[str], str] = (None, "")
+    for m in _RATIO.finditer(s, 0, pos):
+        found = _RATIOS[int(m.lastgroup[1:])][:2]
+    return found
+
+
+def _covenants(s: str, section: str, ctx: Dict[str, Any]):
+    """"All financial covenants are met" while the covenant table shows one that is not."""
+    m = re.search(r"\b(?:all|every)\b[^.;:]{0,45}\bcovenants?\b", s, re.I)
+    if (not m or not re.search(r"\b(?:met|compl(?:y|ies|ied|iant|iance)|adher\w+|satisf(?:y|ied|ies))\b", s, re.I)
+            # Instructions and forecasts are not statements about this year's table.
+            or re.search(r"\b(?:obtain|confirm\w*|ensure|verif\w*|monitor\w*|subject to|contingent|must|shall|will|not)\b", s[:m.end()], re.I)
+            or re.match(r"[^.;]{0,50}\b(?:must|shall|will|except|other than|barring|not)\b", s[m.end():], re.I)):
+        return
+    for key, label, op, limit, unit in TESTED:
+        v = as_number(ctx["ratios"].get(key))
+        if v is None or (v <= limit if op == "<=" else v >= limit):
+            continue
+        # The section may say "all met" of most and then name the one that is not.
+        if any(re.search(re.escape(label).replace(r"\ ", r"\s*"), x, re.I) and re.search(r"below|above|not met|not compl|breach|shortfall|exceed|except", x, re.I)
+               for x in _sentences(section)):
+            continue
+        yield "table", f"Not all are met: {label} is {v:.2f}{unit} against a {'maximum' if op == '<=' else 'minimum'} of {limit:.2f}{unit}"
+
+
+def _thresholds(s: str):
+    """"1.05x comfortably exceeds the covenant of 1.33x"."""
+    gap = r"(?:(?!\d[\d,]*\.\d+x)[^;]){0,60}?"
+    for m in re.finditer(rf"{_X}(?P<mid>{gap})\b(?:(?P<up>above|exceed(?:s|ing)?|higher than)|(?P<down>below|within|lower than))\b{gap}{_X}(?! (?:and|,))", s, re.I):
+        v, limit = _n(m.group(1)), _n(m.group(5))
+        if re.search(r"\b(?:no|not|never|nor|without|drop\w*|fall\w*|from)\b", s[m.start("mid"):m.end()], re.I):
+            continue
+        if (m.group("up") and v < limit) or (m.group("down") and v > limit):
+            yield "table", f"{v:.2f}x is {'below' if v < limit else 'above'} {limit:.2f}x, not {'above' if m.group('up') else 'within'} it"
+
+
+def _scenarios(s: str) -> List[str]:
+    """Stress cases named in the sentence, by the names used in the sensitivity table."""
+    sales = {n for n in ("10", "15") if re.search(rf"(?<![\d.]){n}\s?%[^.;]{{0,25}}(?:sales|revenue)|(?:sales|revenue)[^.;%]{{0,25}}(?<![\d.]){n}\s?%", s, re.I)}
+    margin = {n for n in ("2", "5") if re.search(rf"(?<![\d.]){n}[\s-]?(?:pp\b|percentage[- ]points?)", s, re.I)}
+    if "10" in sales and "2" in margin and re.search(r"combin|coupled|together| and | with ", s, re.I):
+        return ["Sales -10% and margin -2 pp"] + (["Sales -15%"] if "15" in sales else []) + (["EBITDA margin -5 pp"] if "5" in margin else [])
+    return ([f"Sales -{n}%" for n in sorted(sales)] + [f"EBITDA margin -{n} pp" for n in sorted(margin)]
+            + (["Interest rate +200 bps"] if re.search(r"200\s?(?:bps|basis)", s, re.I) else []))
+
+
+def _case(name: str) -> str:
+    return name if name.startswith("EBITDA") else name[0].lower() + name[1:]
+
+
+def _stress(s: str, ctx: Dict[str, Any]):
+    rows = {r["scenario"]: r.get("dscr") for r in ctx["cma"].get("sensitivity") or [] if r.get("dscr") is not None}
+    named = [n for n in _scenarios(s) if n in rows]
+    if not named:
+        return
+    close = lambda a, b: abs(a - b) < 0.006  # noqa: E731
+    quoted = [_n(m.group(1)) for m in re.finditer(_X, s) if _ratio_at(s, m.start())[0] == "dscr"]
+    allowed = [rows[n] for n in named] + [rows.get("Base case", -1)]
+    for v in quoted:
+        whose = [n for n, d in rows.items() if close(d, v)]
+        if whose and not any(close(v, a) for a in allowed):
+            right = "; ".join(f"{_case(n)} gives {rows[n]:.2f}x" for n in named)
+            yield "table", f"{v:.2f}x is the DSCR for {_case(whose[0])}; {right}"
+    worst = min(rows, key=rows.get)
+    if re.search(r"(?:most severe|worst)", s, re.I) and any(close(v, rows[n]) for v in quoted for n in named) and min(quoted) > rows[worst] + 0.006:
+        yield "table", f"The lowest stress-case DSCR is {rows[worst]:.2f}x ({_case(worst)})"
+
+
+def _ratio_years(s: str, ctx: Dict[str, Any]):
+    """A ratio from the spread quoted against another year."""
+    rows = (ctx["cma"].get("actuals") or []) + ((ctx["cma"].get("projections") or {}).get("rows") or [])
+    for m in re.finditer(rf"{_X}\s*\(?(?:in|for|as of|as at|by)\s+FY\s?(?:20)?(\d{{2}})(?!\d)", s, re.I):
+        key, label = _ratio_at(s, m.start())
+        by = {_year(r["year"]): r[key] for r in rows if key and r.get(key) is not None and _year(r["year"]) is not None}
+        v, year = _n(m.group(1)), int(m.group(2))
+        other = [y for y, x in by.items() if abs(x - v) < 0.006]
+        if year in by and other and year not in other:
+            yield "table", f"{v:.2f}x is {label} for FY{other[0]:02d}; FY{year:02d} is {by[year]:.2f}x"
+
+
+_MONEY = r"₹\s?([\d,]+(?:\.\d+)?)\s*(Cr\b|crores?\b|lakhs?\b)(?!\s*(?:crores?|Cr)\b)"
+
+
+def _crore(num: str, unit: str) -> float:
+    return _n(num) / (100 if unit.lower().startswith("lakh") else 1)
+
+
+def _amounts(s: str, ctx: Dict[str, Any]):
+    asked = as_number((ctx["cma"].get("facility") or {}).get("amount_cr"))
+    same = lambda a, b: abs(a - b) <= max(0.006, 0.005 * abs(b))  # noqa: E731
+    for m in re.finditer(rf"\b(?:term loan|loan|facility|working[- ]capital (?:limit|facility))(?: facility)?(?: amounting to| amount)?(?: of)? {_MONEY}", s, re.I):
+        lead = s[max(0, m.start() - 60):m.start()]
+        # Only the loan being asked for; existing limits and other companies' loans are not it.
+        if not asked or not re.search(r"propos|request|sought|under consideration|approached", lead, re.I) or re.search(r"existing|renew|enhanc|outstanding|previous", lead, re.I):
+            continue
+        v = _crore(m.group(1), m.group(2))
+        if not same(v, asked):
+            yield "amount", f"The case is for {_inr_cr(asked)}, not {_inr_cr(v)}"
+    for m in re.finditer(rf"{_MONEY}\s*\((?:equivalent to|or|i\.e\.,?|approximately|about)?\s*{_MONEY}\)", s, re.I):
+        a, b = _crore(m.group(1), m.group(2)), _crore(m.group(3), m.group(4))
+        if not same(a, b) and (a >= 10 * b or b >= 10 * a):
+            yield "amount", f"One figure is given as both {_inr_cr(a)} and {_inr_cr(b)}"
+    for m in re.finditer(r"₹\s?[\d,.]+\s*(?:Cr|crores?)\s+(?:crores?|Cr|lakhs?)\b", s, re.I):
+        yield "amount", f"The unit in \"{m.group(0)}\" is garbled"
+
+
+def _inr_cr(v: float) -> str:
+    return f"₹{v:,.2f} Cr".replace(".00 Cr", " Cr") if v < 1000 else f"₹{_inr(v)} Cr"
+
+
 def peer_basis(ctx: Dict[str, Any]) -> Optional[Tuple[float, float]]:
     """(borrower's sales in the peer table, its latest quarter in this memo) when the peer row is on another basis."""
     own = (ctx["fin"].get("peer_self_metrics") or {}).get("sales_qtr_cr")
@@ -264,12 +394,14 @@ def check(prose: Dict[str, str], ctx: Dict[str, Any]) -> List[Dict[str, str]]:
     """[{section, kind, excerpt, issue}]: statements the accounts contradict."""
     f = Facts(ctx)
     out: List[Dict[str, str]] = []
-    if not f.years:
-        return out
     for key, text in prose.items():
         said = set()
         for s in _sentences(text):
-            rules = [_comparisons(s)] if key in _OTHERS else [_basis_and_year(s, f), _rates(s, f), _across_gap(s, f), _direction(s, f)]
+            rules = [_amounts(s, ctx)]
+            if f.years:
+                rules += [_comparisons(s)] if key in _OTHERS else [
+                    _basis_and_year(s, f), _rates(s, f), _across_gap(s, f), _direction(s, f),
+                    _covenants(s, text, ctx), _thresholds(s), _stress(s, ctx), _ratio_years(s, ctx)]
             for kind, issue in (x for r in rules for x in r):
                 if issue not in said:
                     said.add(issue)
