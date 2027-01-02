@@ -9,7 +9,7 @@ stays with the credit officer.
 import re
 from typing import Any, Dict, List
 
-from cma import FI_LABEL
+from cma import FI_LABEL, missing_years
 from finance_utils import as_number
 
 STANCES = ("supportable", "refer", "not_supported", "withheld")
@@ -83,6 +83,10 @@ def assess(cm: Dict[str, Any], flags: List[Dict[str, Any]], scorecard: Dict[str,
         watch.append(f"DSCR falls below {MIN_DSCR:.2f}x in {len(stressed)} of {len(cm['sensitivity']) - 1} stress cases "
                      f"(lowest {worst['dscr']:.2f}x: {worst['scenario']})")
 
+    gone = missing_years(act)
+    if gone:
+        watch.append(f"{' and '.join(gone)} {'is' if len(gone) == 1 else 'are'} missing from the accounts used: growth rates and averages skip "
+                     "it. Obtain the audited accounts for that period")
     pending = f" {open_items} pre-sanction item{'s are' if open_items != 1 else ' is'} still open." if open_items else ""
     if entity.get("status") == "mismatch":
         stance = "withheld"

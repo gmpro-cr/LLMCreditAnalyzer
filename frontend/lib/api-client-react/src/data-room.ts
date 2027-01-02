@@ -214,6 +214,8 @@ export interface CamSummary {
   year?: string;
   metrics?: Record<string, number | null>;
   ebitda_margin_avg3?: number | null;
+  /** Names the years averaged when one is missing from the accounts. */
+  ebitda_margin_avg_label?: string | null;
   rating?: string | null;
   grade?: string | null;
   grade_score?: number | null;
@@ -235,6 +237,8 @@ export interface CamSummary {
     checked: number;
     untraced: { section: string; figure: string; excerpt: string }[];
     mismatched?: { ratio: string; stated: number; computed: number }[];
+    /** Statements whose figures exist but are used wrongly: mixed basis, wrong growth rate, wrong direction. */
+    claims?: { section: string; kind: "basis" | "growth" | "direction"; excerpt: string; issue: string }[];
   };
   /** Sections the last run could not draft (AI provider busy); cleared as they are redrafted. */
   failed_sections?: string[];

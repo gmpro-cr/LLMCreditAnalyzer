@@ -6,6 +6,7 @@ data are excluded and the remaining weights are renormalised.
 """
 from typing import Dict, Any, List, Optional
 
+from cma import recent
 from finance_utils import as_number
 
 
@@ -119,7 +120,7 @@ def apply_caps(sc: Dict[str, Any], cm: Dict[str, Any], flags: List[Dict[str, Any
         caps.append(("CG-6", f"projected DSCR falls to {min(proj):.2f}x"))
     elif proj and min(proj) < 1.25:
         caps.append(("CG-4", f"projected DSCR falls to {min(proj):.2f}x"))
-    fcf = [a.get("fcf") for a in act[-3:]]
+    fcf = [a.get("fcf") for a in recent(act)]
     if len(fcf) == 3 and all(v is not None and v < 0 for v in fcf):
         caps.append(("CG-2", "free cash flow negative in each of the last 3 years"))
     nw = last.get("net_worth")

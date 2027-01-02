@@ -34,6 +34,12 @@ export function AssessmentPanel({ summary, sections }: { summary: CamSummary; se
     const s = byKey.get(u.section);
     return s && !s.isReviewed && s.content.includes(u.figure);
   });
+  const plain = (t: string) => t.replace(/[*`]/g, "").replace(/\u2011/g, "-").replace(/\s+/g, " ");
+  // Same rule: a claim is settled once its section is reviewed or its sentence is rewritten.
+  const claims = (check?.claims ?? []).filter((c) => {
+    const s = byKey.get(c.section);
+    return s && !s.isReviewed && plain(s.content).includes(c.excerpt.replace(/…$/, ""));
+  });
   const misquoted = check?.mismatched ?? [];
 
   return (
@@ -79,6 +85,21 @@ export function AssessmentPanel({ summary, sections }: { summary: CamSummary; se
                       <li key={`${u.section}-${u.figure}`}>
                         <a href={`#section-${u.section}`} className="font-medium">{u.figure}</a>
                         <span className="text-muted-foreground"> in {byKey.get(u.section)?.sectionTitle}: “{u.excerpt}”</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {claims.length > 0 && (
+                <details className="mt-1">
+                  <summary className="cursor-pointer font-medium text-warn">
+                    {claims.length} statement{claims.length === 1 ? " does" : "s do"} not match the accounts
+                  </summary>
+                  <ul className="mt-2 space-y-2">
+                    {claims.map((c) => (
+                      <li key={`${c.section}-${c.issue}`}>
+                        <a href={`#section-${c.section}`} className="font-medium">{c.issue}</a>
+                        <span className="text-muted-foreground"> in {byKey.get(c.section)?.sectionTitle}: “{c.excerpt}”</span>
                       </li>
                     ))}
                   </ul>

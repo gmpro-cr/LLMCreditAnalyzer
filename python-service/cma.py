@@ -16,7 +16,8 @@ Conventions
   exceptional items. Existing debt carries its historical finance cost; the proposed
   facility carries its own rate (RM input, else 9%).
 """
-from typing import Any, Dict, List, Optional
+import re
+from typing import Any, Dict, List, Optional, Tuple
 
 from finance_utils import EXISTING_DEBT_AMORT_YEARS, TL_TENOR_YEARS, as_number
 from finance_utils import dscr as _dscr
@@ -44,6 +45,65 @@ def _div(a, b) -> Optional[float]:
 
 def _pct(a, b) -> Optional[float]:
     return round(a / b * 100, 1) if a is not None and b not in (None, 0) else None
+
+
+_MONTHS = {m: i for i, m in enumerate("jan feb mar apr may jun jul aug sep oct nov dec".split(), 1)}
+
+
+def years_between(a: Any, b: Any) -> Optional[float]:
+    """Years from label a to label b ("Mar 2023" -> "Mar 2026" = 3.0); None if either is unreadable."""
+    def at(label):
+        m = re.search(r"(?:([A-Za-z]{3})[a-z]*\s+)?(?:FY\s?)?((?:19|20)\d{2})", str(label))
+        return int(m.group(2)) + _MONTHS.get((m.group(1) or "mar").lower(), 3) / 12 if m else None
+    x, y = at(a), at(b)
+    return None if x is None or y is None else round(y - x, 2)
+
+
+def consecutive(a: Any, b: Any) -> bool:
+    """Is b the accounting year after a? A changed year-end (Dec to Mar) is not a missing year."""
+    n = years_between(a, b)
+    return n is None or 0 < n < 1.75
+
+
+def recent(act: List[Dict[str, Any]], n: int = 3) -> List[Dict[str, Any]]:
+    """The reported years among the last n calendar years. Counting rows instead treated FY23, FY25
+    and FY26 as "the last three years" when the source had no FY24."""
+    out = []
+    for a in act[-n:]:
+        gap = years_between(a.get("year"), act[-1].get("year"))
+        if gap is None or gap < n - 0.25:
+            out.append(a)
+    return out
+
+
+def missing_years(act: List[Dict[str, Any]]) -> List[str]:
+    """Labels of years absent between reported ones, e.g. ["FY24"]."""
+    out = []
+    for a, b in zip(act, act[1:]):
+        if not consecutive(a["year"], b["year"]):
+            last = int(re.search(r"(?:19|20)\d{2}", str(b["year"])).group(0))
+            out += [f"FY{(last - k) % 100:02d}" for k in range(round(years_between(a["year"], b["year"])) - 1, 0, -1)]
+    return out
+
+
+def sales_cagr(act: List[Dict[str, Any]]) -> Tuple[Optional[float], int]:
+    """(rate, years it covers), from the reported year nearest to three years back. The period comes
+    from the dates: FY22 to FY26 was once labelled a 3-yr CAGR because only four years were listed."""
+    with_sales = [a for a in act if a["sales"]]
+    if len(with_sales) < 2 or with_sales[-1] is not act[-1]:
+        return None, 0
+    last = act[-1]
+    spans = [(a, years_between(a["year"], last["year"]) or (len(act) - 1 - act.index(a))) for a in with_sales[:-1]]
+    first, n = min(spans, key=lambda s: (abs(s[1] - 3), -s[1]))
+    return _cagr(first["sales"], last["sales"], n), round(n)
+
+
+def avg_label(act: List[Dict[str, Any]]) -> str:
+    """"3-yr average", or the years actually averaged when one is missing."""
+    got = recent(act)
+    if len(got) == 3:
+        return "3-yr average"
+    return "average of " + " and ".join("FY" + re.sub(r"\D", "", str(a["year"]))[-2:] for a in got) if len(got) > 1 else "latest year"
 
 
 def facility_terms(facility: Dict[str, Any], rm: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -89,7 +149,8 @@ def actuals(deep: Dict[str, Any]) -> List[Dict[str, Any]]:
         cl_ex_bank = _sum(g("trade_payables"), g("advance_from_customers"), g("other_liability_items"))
         cl = _sum(st, cl_ex_bank) if st is not None or not debt else None
         tol = (g("total_assets") - nw) if g("total_assets") is not None and nw is not None else None
-        prev_sales = _v(rows, "sales", i - 1)
+        # Growth needs the year before; across a missing year it would be a two-year change.
+        prev_sales = _v(rows, "sales", i - 1) if i and consecutive(deep["years"][i - 1], year) else None
         out.append({
             "year": year, "kind": "actual",
             "sales": sales,
@@ -142,6 +203,8 @@ def fi_actuals(act: List[Dict[str, Any]], deep: Dict[str, Any], kind: str) -> Li
     prev: Dict[str, Any] = {}
     for i, a in enumerate(act):
         a.update({k: None for k in _CORPORATE})
+        if prev and not consecutive(prev["year"], a["year"]):
+            prev = {}  # averages need the year before
         dep, assets = _v(rows, "deposits", i), _v(rows, "total_assets", i)
         funds = _sum(a["total_debt"], dep)
         avg = lambda now, key: (now + prev[key]) / 2 if now is not None and prev.get(key) is not None else now  # noqa: E731
@@ -171,24 +234,23 @@ def _cagr(first, last, n) -> Optional[float]:
 def project(act: List[Dict[str, Any]], fac: Dict[str, Any], years: int = 2) -> Dict[str, Any]:
     """Conservative projections (no other income / exceptional items).
 
-    growth  = half the 3-yr sales CAGR, floored at 0 and capped at 10%
-    margin  = average EBITDA margin of the last 3 years
+    growth  = half the sales CAGR (3-yr, or the nearest span reported), floored at 0 and capped at 10%
+    margin  = average EBITDA margin of the years reported within the last 3
     debt    = existing term debt amortises over 5 yrs; WC lines flat; proposed TL
               drawn at the start of year 1 and repaid per facility_terms
     """
     if not act:
         return {"rows": [], "assumptions": {}}
-    last = act[-1]
-    window = act[-4:] if len(act) >= 4 else act
-    cagr = _cagr(window[0]["sales"], last["sales"], len(window) - 1)
+    last, window = act[-1], recent(act)
+    cagr, cagr_years = sales_cagr(act)
     g = min(max((cagr or 0) * 0.5, 0.0), 0.10)
-    margins = [a["ebitda_margin"] for a in act[-3:] if a["ebitda_margin"] is not None]
+    margins = [a["ebitda_margin"] for a in window if a["ebitda_margin"] is not None]
     m = (sum(margins) / len(margins) / 100) if margins else 0.12
-    taxes = [a["tax_pct"] for a in act[-3:] if a["tax_pct"] is not None and 0 <= a["tax_pct"] <= 45]
+    taxes = [a["tax_pct"] for a in window if a["tax_pct"] is not None and 0 <= a["tax_pct"] <= 45]
     tax = (sum(taxes) / len(taxes) / 100) if taxes else 0.25
-    payouts = [a["dividend_payout_pct"] for a in act[-3:] if a["dividend_payout_pct"] is not None]
+    payouts = [a["dividend_payout_pct"] for a in window if a["dividend_payout_pct"] is not None]
     payout = min((sum(payouts) / len(payouts) / 100) if payouts else 0.3, 0.9)
-    debts = [a["total_debt"] for a in act[-2:] if a["total_debt"]]
+    debts = [a["total_debt"] for a in recent(act, 2) if a["total_debt"]]
     avg_debt = sum(debts) / len(debts) if debts else None
     # Effective finance-cost rate: reported finance costs include lease and other
     # finance charges, so on a lightly-borrowed balance sheet the implied rate is
@@ -252,6 +314,7 @@ def project(act: List[Dict[str, Any]], fac: Dict[str, Any], years: int = 2) -> D
         debt_prev = debt
     return {"rows": rows, "assumptions": {
         "sales_growth_pct": round(g * 100, 1), "hist_cagr_pct": round(cagr * 100, 1) if cagr is not None else None,
+        "cagr_years": cagr_years, "avg_label": avg_label(act),
         "ebitda_margin_pct": round(m * 100, 1), "tax_rate_pct": round(tax * 100, 1),
         "dividend_payout_pct": round(payout * 100, 1), "interest_rate_pct": round(rate * 100, 2), "facility_rate_pct": fac["rate_pct"],
         "existing_term_debt_cr": round(term0, 1), "existing_principal_pa_cr": round(ex_principal, 1),
@@ -277,12 +340,11 @@ def assess(act: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     """Rule-based rating per parameter with the evidence used."""
     if not act:
         return {}
-    last = act[-1]
-    window = act[-4:] if len(act) >= 4 else act
-    cagr = _cagr(window[0]["sales"], last["sales"], len(window) - 1)
-    margins = [a["ebitda_margin"] for a in act[-3:] if a["ebitda_margin"] is not None]
+    last, window = act[-1], recent(act)
+    cagr, cagr_years = sales_cagr(act)
+    margins = [a["ebitda_margin"] for a in window if a["ebitda_margin"] is not None]
     avg_m = sum(margins) / len(margins) if margins else 0
-    pats = [a["pat"] for a in act[-3:] if a["pat"] is not None]
+    pats = [a["pat"] for a in window if a["pat"] is not None]
     c = (cagr or 0) * 100
     em = last["ebitda_margin"] or 0
     # None (negative base or no data) ranks as worst; 0.0 is a debt-free borrower, the best case.
@@ -290,7 +352,7 @@ def assess(act: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     ds = last.get("dscr") or 0
     shown = lambda k: "not meaningful" if last[k] is None else f"{last[k]:.2f}x"  # noqa: E731
     cr = last["current_ratio"] or 0
-    cfos = [a["cfo"] for a in act[-3:] if a["cfo"] is not None]  # a missing year is not a negative one
+    cfos = [a["cfo"] for a in window if a["cfo"] is not None]  # a missing year is not a negative one
     cfo_pos = bool(cfos) and all(v > 0 for v in cfos)
     span = f"of the last {len(cfos)} reported years" if len(cfos) > 1 else "latest reported year"
     ccc = last.get("ccc")
@@ -299,11 +361,12 @@ def assess(act: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     negative_wc = ccc is not None and ccc < 0 and cfo_pos and de < 1.0
     return {
         "sales": {"rating": _band(c >= 10 and (last["sales_growth"] or 0) >= 0, c >= 0),
-                  "basis": f"3-yr sales CAGR {c:.1f}%, latest YoY {last['sales_growth'] or 0:.1f}%"},
+                  "basis": (f"{cagr_years}-yr sales CAGR {c:.1f}%" if cagr is not None else "Sales CAGR not available")
+                           + (f", latest YoY {last['sales_growth']:.1f}%" if last["sales_growth"] is not None else ", latest YoY not available")},
         "profitability": {
             "rating": _band(em >= 15 and em - avg_m >= -2 and all(p > 0 for p in pats),
                             em >= 8 and (last["pat"] or 0) > 0),
-            "basis": f"EBITDA margin {em:.1f}% (3-yr avg {avg_m:.1f}%), "
+            "basis": f"EBITDA margin {em:.1f}% ({avg_label(act).replace('average', 'avg')} {avg_m:.1f}%), "
                      f"PAT {'positive' if (last['pat'] or 0) > 0 else 'negative'} in latest year"},
         "leverage": {"rating": _band(de <= 2 and ds >= 1.5 and tt <= 1.5, de <= 3.5 and ds >= 1.25 and tt <= 3),
                      "basis": f"Total debt/EBITDA {shown('debt_ebitda')}, pro forma DSCR {ds:.2f}x, TOL/TNW {shown('tol_tnw')}"},

@@ -240,7 +240,7 @@ function FiguresStrip({ s }: { s: CamSummary }) {
         </>
       ) : (
         <>
-      <Figure label="EBITDA margin" value={fp(m.ebitda_margin)} note={s.ebitda_margin_avg3 != null ? `3-yr avg ${s.ebitda_margin_avg3.toFixed(1)}%` : undefined} />
+      <Figure label="EBITDA margin" value={fp(m.ebitda_margin)} note={s.ebitda_margin_avg3 != null ? `${s.ebitda_margin_avg_label ?? "3-yr avg"} ${s.ebitda_margin_avg3.toFixed(1)}%` : undefined} />
       <Figure label="Total debt / EBITDA" value={fx(m.debt_ebitda)} note="Covenant ≤ 3.50x" tone={m.debt_ebitda != null && m.debt_ebitda > 3.5 ? "risk" : undefined} />
       <Figure label="DSCR (pro forma)" value={fx(m.dscr)} note="Benchmark ≥ 1.25x" tone={m.dscr != null && m.dscr < 1.25 ? "risk" : undefined} />
         </>

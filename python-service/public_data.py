@@ -12,6 +12,7 @@ import time
 import httpx
 from typing import Optional, Dict, Any, List
 
+from cma import years_between
 from finance_utils import derive_pat
 from identity import name_match
 from screener_http import SourceBusy, get as screener_get
@@ -387,14 +388,17 @@ def fetch_screener_financials(symbol: str, company_name: str = "") -> dict:
     cfo_op_ratio    = [_parse_number(rat_tbl.get("CFO/OP", {}).get(k)) for k in year_keys]
 
     # Compounded growth rates
+    def _span(n_points):  # by date: a missing year must not shorten the period
+        return years_between(year_keys[0], year_keys[n_points - 1]) or n_points - 1
+
     rev_cagr_3y = None
     if revenue and len(revenue) >= 2 and revenue[0] and revenue[-1] and revenue[0] > 0:
-        n_years = len(revenue) - 1
+        n_years = _span(len(revenue))
         rev_cagr_3y = round(((revenue[-1] / revenue[0]) ** (1 / n_years) - 1) * 100, 1)
 
     pat_cagr_3y = None
     if pat and len(pat) >= 2 and pat[0] and pat[-1] and pat[0] > 0 and pat[-1] > 0 and pat[0] > 0:
-        n_years = len(pat) - 1
+        n_years = _span(len(pat))
         try:
             pat_cagr_3y = round(((pat[-1] / pat[0]) ** (1 / n_years) - 1) * 100, 1)
         except Exception:

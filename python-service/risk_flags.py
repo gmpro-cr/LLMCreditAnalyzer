@@ -4,6 +4,8 @@ Returns a list of risk flags with severity (high/medium/low) and evidence.
 """
 from typing import Dict, List, Any
 
+from cma import recent
+
 
 RATIO_RISK_RULES = [
     # (ratio_key, operator, threshold, severity, title, description_template)
@@ -143,7 +145,8 @@ def trend_flags(cm: Dict[str, Any]) -> List[Dict[str, Any]]:
 
     def series(key, n):
         vals = [a.get(key) for a in act[-n:]]
-        return vals if len(vals) == n and all(v is not None for v in vals) else None
+        # "Each of the last 3 years" must be three years in a row, not three rows either side of a gap.
+        return vals if len(vals) == n and all(v is not None for v in vals) and len(recent(act, n)) == n else None
 
     proj = [(r["dscr"], r["year"]) for r in (cm.get("projections") or {}).get("rows") or [] if r.get("dscr") is not None]
     if proj and min(proj)[0] < 1.25:

@@ -6,8 +6,8 @@
 import { listSections, bulkUpdateSections, insertSections, replaceRiskFlags, insertCaseDocument, updateCaseDocument } from "./supabase-db.js";
 import { MEMO_SECTIONS, blankSectionRows } from "./sections.js";
 
-type Section = { content?: string; confidence?: string; ai_generated?: boolean; drafted?: boolean; figure_check?: { checked: number; untraced: unknown[] } };
-type FigureCheck = { checked?: number; checked_by?: Record<string, number>; untraced?: { section: string }[]; mismatched?: unknown[] };
+type Section = { content?: string; confidence?: string; ai_generated?: boolean; drafted?: boolean; figure_check?: { checked: number; untraced: unknown[]; claims?: unknown[] } };
+type FigureCheck = { checked?: number; checked_by?: Record<string, number>; untraced?: { section: string }[]; claims?: { section: string }[]; mismatched?: unknown[] };
 
 export interface SaveOptions {
   /** Only these sections were redrafted: keep the summary and risk flags, merge failed_sections. */
@@ -34,13 +34,15 @@ function flagDescription(f: Record<string, unknown>): string {
 function mergeFigureCheck(prev: FigureCheck, cam: Record<string, unknown>, requested: string[]): FigureCheck {
   const checked_by = { ...(prev.checked_by ?? {}) };
   let untraced = prev.untraced ?? [];
+  let claims = prev.claims ?? [];
   for (const k of requested) {
     const fc = (cam[k] as Section | undefined)?.figure_check;
     if (!fc) continue;
     checked_by[k] = fc.checked;
     untraced = [...untraced.filter((u) => u.section !== k), ...(fc.untraced as { section: string }[])];
+    claims = [...claims.filter((c) => c.section !== k), ...((fc.claims ?? []) as { section: string }[])];
   }
-  return { ...prev, checked_by, checked: Object.values(checked_by).reduce((a, b) => a + b, 0), untraced };
+  return { ...prev, checked_by, checked: Object.values(checked_by).reduce((a, b) => a + b, 0), untraced, claims };
 }
 
 /** Returns the AI sections the source could not draft. */

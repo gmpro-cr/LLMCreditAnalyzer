@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Optional, Tuple, Union
 
 import cma as cma_mod
 import decision as decision_mod
+import claims
 import grounding
 import organogram as og
 from cam_tables import COVENANTS, _inr, peer_table
@@ -330,6 +331,16 @@ def spread_table(ctx: Dict[str, Any]) -> str:
     return table(head, rows)
 
 
+def gap_note(ctx: Dict[str, Any]) -> str:
+    gone = cma_mod.missing_years(ctx["cma"].get("actuals") or [])
+    if not gone:
+        return ""
+    have = [y for y in ((ctx["deep"] or {}).get("standalone") or {}).get("years") or [] if _fy(y) in gone]
+    return (f"{' and '.join(gone)} {'is' if len(gone) == 1 else 'are'} missing from the {ctx['cma']['basis'].lower()} accounts in the source. "
+            "Growth is not shown for the year after the gap, and averages use only the reported years"
+            + ("; the standalone accounts do include it" if len(have) == len(gone) and ctx["cma"]["basis"] != "Standalone" else ""))
+
+
 def period_note(ctx: Dict[str, Any]) -> str:
     return "; ".join(f"{_fy(y)} accounts cover {m} months (year-end changed): income and cash-flow figures are annualised (× 12/{m}), "
                      "balance-sheet figures are as reported" for y, m in ((ctx["deep"] or {}).get("period_months") or {}).items())
@@ -357,7 +368,7 @@ def change_lines(ctx: Dict[str, Any]) -> str:
     act = ctx["cma"].get("actuals") or []
     names = [("sales", "sales"), ("ebitda", "EBITDA"), ("pat", "PAT"), ("net_worth", "net worth"), ("total_debt", "total debt"),
              ("deposits", "deposits"), ("assets", "total assets")]
-    if len(act) > 1:
+    if len(act) > 1 and cma_mod.consecutive(act[-2]["year"], act[-1]["year"]):
         got = [f"{n} {c}" for k, n in names if (c := pc(act[-1].get(k), act[-2].get(k)))]
         if got:
             out.append(f"{_fy(act[-1]['year'])} over {_fy(act[-2]['year'])}: " + ", ".join(got))
@@ -419,7 +430,7 @@ def fi_basis_md(ctx: Dict[str, Any]) -> str:
                     + ("Premiums and claims drive its cash flow" if ctx["cma"]["fi"] == "insurer" else
                        "Interest is its main operating cost and borrowings fund its assets") + ", so DSCR, "
                     "debt service projections, stress cases and working-capital limits built for trading and manufacturing companies are not computed, "
-                    "and the internal grade model does not apply.", period_note(ctx)])
+                    "and the internal grade model does not apply.", period_note(ctx), gap_note(ctx)])
 
 
 def fi_rules(ctx: Dict[str, Any]) -> str:
@@ -440,9 +451,9 @@ def assumptions_md(ctx: Dict[str, Any]) -> str:
         f"Basis: **{cm['basis']}** financial statements (Screener.in); the borrower entity's standalone "
         f"headline figures are shown in the Group Structure section. Verify against audited accounts.",
         f"Projections ({_fy(((cm.get('projections') or {}).get('rows') or [{}])[0].get('year', ''))} onward) are "
-        f"conservative and indicative: sales growth {fp(a.get('sales_growth_pct'))} p.a. (half the 3-yr CAGR of "
+        f"conservative and indicative: sales growth {fp(a.get('sales_growth_pct'))} p.a. (half the {a.get('cagr_years') or 3}-yr CAGR of "
         f"{fp(a.get('hist_cagr_pct'))}, floored at 0% and capped at 10%), EBITDA margin {fp(a.get('ebitda_margin_pct'))} "
-        f"(3-yr average), tax {fp(a.get('tax_rate_pct'))}, dividend payout {fp(a.get('dividend_payout_pct'))}; "
+        f"({a.get('avg_label') or '3-yr average'}), tax {fp(a.get('tax_rate_pct'))}, dividend payout {fp(a.get('dividend_payout_pct'))}; "
         f"other income and exceptional items excluded.",
         f"Debt: existing term debt of ₹{fa(a.get('existing_term_debt_cr'))} Cr assumed to amortise over "
         f"{EXISTING_DEBT_AMORT_YEARS} years (₹{fa(a.get('existing_principal_pa_cr'))} Cr p.a.); "
@@ -464,7 +475,7 @@ def assumptions_md(ctx: Dict[str, Any]) -> str:
         "DSCR = (PAT + Depreciation + Interest) / (Interest + scheduled principal of term debt + proposed TL). "
         "Current maturities of long-term debt may be classified within short-term borrowings — obtain the "
         "repayment schedule to firm up DSCR.",
-        period_note(ctx),
+        period_note(ctx), gap_note(ctx),
     ]
     return bullets(items)
 
@@ -518,6 +529,12 @@ def entity_table(ctx: Dict[str, Any]) -> str:
                      fa(e.get("turnover_cr")), fa(e.get("pat_cr")), fa(e.get("net_worth_cr"))])
     return table(["Entity", "Type", "Country", "Holding", "Turnover (₹ Cr)", "PAT (₹ Cr)", "Net worth (₹ Cr)"],
                  rows, align_right_from=3)
+
+
+def peer_basis_note(ctx: Dict[str, Any]) -> str:
+    b = claims.peer_basis(ctx)
+    return "" if not b else (f"The borrower's row in the peer table is not on the consolidated basis used elsewhere in this memorandum: sales of ₹{fa(b[0])} Cr "
+                             f"against ₹{fa(b[1])} Cr consolidated in the latest quarter. Read it as standalone.")
 
 
 def standalone_table(ctx: Dict[str, Any]) -> str:
@@ -823,6 +840,9 @@ def info_requests(ctx: Dict[str, Any]) -> List[Tuple[str, str, str]]:
     need(not sec.get("primary"), "Before sanction", "Primary security and charge type (exclusive / pari passu)", "Security snapshot")
     need(not sec.get("collateral"), "Before sanction", "Collateral details with valuation and date", "Security cover")
     need(not sec.get("guarantees"), "Before sanction", "Personal / corporate guarantees with guarantor net worth", "Security")
+    gone = cma_mod.missing_years(ctx["cma"].get("actuals") or [])
+    need(gone, "Before sanction", f"Audited {ctx['cma']['basis'].lower()} accounts for {' and '.join(gone)}",
+         "Missing from the source; growth rates and averages skip it")
     need(not _rm(rm, "banking"), "Before sanction", "Lender-wise banking arrangement (FB/NFB/TL: sanctioned, outstanding, security)",
          "Banking arrangement; system exposure")
     fi = ctx["cma"].get("fi")
@@ -964,7 +984,7 @@ def build_context(ctx: Dict[str, Any]) -> str:
         parts.append("BORROWER ENTITY STANDALONE:\n" + sa)
     parts.append("RM INPUTS: " + (str(rm)[:5000] if rm else "none provided — use [RM to provide: <item>] where needed"))
     peers = peer_table(ctx["fin"]) if ctx["fin"].get("peers") else ""
-    parts.append("PEERS (Screener, latest quarter):\n" + (peers or "not available"))
+    parts.append("PEERS (Screener, latest quarter):\n" + (peers or "not available") + "\n" + peer_basis_note(ctx))
     if ctx.get("research"):
         parts.append("WEB RESEARCH BRIEF (claims tagged 'from LLM knowledge — verify' are unverified):\n" + ctx["research"][:10000])
     cov = "; ".join(f"{label} {op} {thr:.2f}{unit}" for _k, label, op, thr, unit in COVENANTS) + "; Total Debt/EBITDA <= 3.50x"
@@ -996,6 +1016,9 @@ RULES = """WRITING RULES (a bank credit committee reads this):
   approximate classification, to be verified from the audited balance sheet" — never as a covenant breach.
 - Annual-report notes are often in ₹ million: convert to ₹ crore (divide by 10) before quoting.
 - Growth figures: YoY compares with the immediately previous year in the spread; quote that year's figure.
+- Say "standalone" or "consolidated" whenever the two appear in one section, and never pair an amount on one basis with a
+  growth rate, ratio or interest cost on the other.
+- "Turned positive", "recovery", "steady" and "consistent growth" must hold for every year in the spread: check the year before.
 - Measured language: no absolutes or praise such as "minimal risk", "fully supported", "robust", "exceptional", "seamless";
   state the cushion with numbers instead.
 - Never repeat these instructions or name context blocks (e.g. "SUMMARY SPREAD") in the text.
@@ -1166,7 +1189,7 @@ def compose(ctx: Dict[str, Any], prose: Dict[str, str]) -> Dict[str, str]:
                            ("**Related-party transactions (largest)**\n\n" + rpt_table(ctx)) if rpt_table(ctx) else "",
                            ("**Statutory auditor's observations**\n\n" + auditor_md(ctx)) if auditor_md(ctx) else "",
                            "**Commentary**", P("contingent_rpt"), ar_src],
-        "peer_comparison": [peer_table(ctx["fin"]) or "_Peer data not available — add listed peers in the Data Room._",
+        "peer_comparison": [peer_table(ctx["fin"]) or "_Peer data not available — add listed peers in the Data Room._", peer_basis_note(ctx),
                             src("Screener.in peer comparison, latest reported quarter (Screener's default basis for each company; "
                                 "may differ from the consolidated spread used elsewhere)."), P("peer_comparison")],
         "due_diligence": [due_diligence_table(ctx), "**Adverse information**", P("due_diligence")],
@@ -1201,6 +1224,7 @@ def summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
     a = (cm.get("actuals") or [{}])[-1]
     asmt = cm.get("assessment") or {}
     sc = ctx.get("scorecard") or {}
+    margins = [x["ebitda_margin"] for x in cma_mod.recent(cm.get("actuals") or []) if x.get("ebitda_margin") is not None]
     sources = []
     if deep.get("years"):
         sources.append({"label": f"Screener.in — {cm['basis'].lower()} statements, {len(deep['years'])} years"
@@ -1220,9 +1244,8 @@ def summary(ctx: Dict[str, Any]) -> Dict[str, Any]:
         "year": _fy(a.get("year")),
         "metrics": {k: a.get(k) for k in ("sales", "sales_growth", "ebitda_margin", "pat", "net_worth", "total_debt",
                                           "debt_ebitda", "tol_tnw", "dscr", "icr", "current_ratio")},
-        "ebitda_margin_avg3": round(sum(x["ebitda_margin"] for x in (cm.get("actuals") or [])[-3:] if x.get("ebitda_margin") is not None)
-                                    / max(1, len([x for x in (cm.get("actuals") or [])[-3:] if x.get("ebitda_margin") is not None])), 1)
-                              if cm.get("actuals") and not cm.get("fi") else None,
+        "ebitda_margin_avg3": round(sum(margins) / len(margins), 1) if margins and not cm.get("fi") else None,
+        "ebitda_margin_avg_label": cma_mod.avg_label(cm["actuals"]).replace("average", "avg") if margins and not cm.get("fi") else None,
         "rating": rating_summary(ar) or None,
         "grade": sc.get("grade") if sc.get("rated") else None,
         "grade_score": sc.get("score") if sc.get("rated") else None,
@@ -1273,7 +1296,8 @@ def build_ctx(financials: Dict[str, Any], company: str, research: str, rm: Dict[
 def case_flags(cm: Dict[str, Any], ratios: Dict[str, Any]) -> List[Dict[str, Any]]:
     """Latest-year ratio flags plus multi-year and projected ones, most severe first."""
     a = cm.get("actuals") or []
-    legacy = {"profit_loss": {"revenue": [x["sales"] for x in a], "pat": [x["pat"] for x in a]}}
+    run = a[max((i for i in range(1, len(a)) if not cma_mod.consecutive(a[i - 1]["year"], a[i]["year"])), default=0):]
+    legacy = {"profit_loss": {"revenue": [x["sales"] for x in run], "pat": [x["pat"] for x in run]}}
     flags = generate_risk_flags(ratios, legacy)
     liq = (cm.get("assessment") or {}).get("liquidity") or {}
     if liq.get("structural"):
@@ -1356,6 +1380,7 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
         # Reported beside the memo, not inside it: the committee copy used to carry notes such as
         # "cites ₹311 Cr in connection with the facility" about the MPBF headroom.
         fc = grounding.check({k: prose.get(k, "")}, evidence) if uses_llm else {"checked": 0, "traced": 0, "untraced": []}
+        fc["claims"] = claims.check({k: prose.get(k, "")}, ctx) if uses_llm else []
         listed = {i["figure"] for i in fc["untraced"]}
         for i in issues:
             fig = f"₹{i['stated_cr']:,.2f} Cr"
@@ -1378,5 +1403,6 @@ def generate(financials: Dict[str, Any], company: str, research: str = "", rm: D
             # Per section, so redrafting one section can update the total.
             "checked_by": {k: v["figure_check"]["checked"] for k, v in out.items() if not k.startswith("_")},
             "untraced": [i for c in checks for i in c["untraced"]],
+            "claims": [i for c in checks for i in c["claims"]],
             "mismatched": [{"ratio": m["label"].upper(), "stated": m["stated"], "computed": m["computed"]} for m in mism]}}
     return out
